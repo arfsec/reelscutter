@@ -31,14 +31,14 @@ jobs:
 
       - name: Install dependencies & build web CSS/JS bundle
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
 
       - name: Configure Capacitor Android & optional live server URL
         env:
           SRV_URL: ${{ github.event.inputs.server_url }}
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           if [ -n "$SRV_URL" ]; then
             node -e '
               const fs = require("fs");

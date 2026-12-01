@@ -320,7 +320,10 @@ async function startServer(): Promise<void> {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Integration-Key, Range');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Admin-Token, X-License-Token, X-Integration-Key, Range'
+        );
         res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Range, Content-Length, Accept-Ranges');
       }
       if (req.method === 'OPTIONS') {
@@ -366,7 +369,8 @@ async function startServer(): Promise<void> {
 
   app.get('/api/license/me', (req: Request, res: Response) => {
     try {
-      const token = extractBearerToken(req);
+      const token =
+        extractBearerToken(req) || String(req.header('x-license-token') || '').trim() || null;
       if (!token) {
         res.status(401).json({ error: 'Token lisensi tidak ditemukan.' });
         return;
@@ -377,6 +381,25 @@ async function startServer(): Promise<void> {
       res.status(401).json({
         error: err instanceof Error ? err.message : 'Sesi lisensi tidak valid.',
       });
+    }
+  });
+
+  app.post('/api/license/consume', (req: Request, res: Response) => {
+    try {
+      const token =
+        extractBearerToken(req) || String(req.header('x-license-token') || '').trim() || null;
+      if (!token) {
+        res.status(401).json({ error: 'Token lisensi tidak ditemukan.' });
+        return;
+      }
+      const session = validateActiveLicenseBearer(token);
+      recordLicenseJobUsage(session.id);
+      const refreshed = validateActiveLicenseBearer(token);
+      res.json({ ok: true, license: refreshed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memverifikasi kuota lisensi.';
+      const code = msg.includes('Kuota harian') ? 403 : 401;
+      res.status(code).json({ error: msg });
     }
   });
 
@@ -525,6 +548,17 @@ async function startServer(): Promise<void> {
       const rawTarget = String(req.query.target || 'hosting');
       const target: ExportPackageTarget =
         rawTarget === 'github-apk' || rawTarget === 'portal' ? rawTarget : 'hosting';
+      let cleanLicenseUrl = '';
+      if (typeof req.query.licenseUrl === 'string' && req.query.licenseUrl.trim()) {
+        try {
+          const parsedLic = new URL(req.query.licenseUrl.trim());
+          if (parsedLic.protocol === 'https:' || parsedLic.protocol === 'http:') {
+            cleanLicenseUrl = parsedLic.toString();
+          }
+        } catch {
+          // ignore malformed licenseUrl
+        }
+      }
       let cleanServerUrl = '';
       if (typeof req.query.serverUrl === 'string' && req.query.serverUrl.trim()) {
         try {
@@ -536,7 +570,10 @@ async function startServer(): Promise<void> {
           // ignore malformed serverUrl
         }
       }
-      await streamExportZipPackage(target, res, cleanServerUrl || undefined);
+      await streamExportZipPackage(target, res, {
+        licensePanelUrl: cleanLicenseUrl || undefined,
+        videoServerUrl: cleanServerUrl || undefined,
+      });
     } catch (err) {
       if (!res.headersSent) {
         res.status(500).json({

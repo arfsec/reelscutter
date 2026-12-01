@@ -17,6 +17,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { IntegrationConfigView, LicensePlan, LicenseRecord } from '../types';
+import { apiUrl } from '../utils/apiBase';
 
 interface AdminPanelProps {
   adminToken: string | null;
@@ -34,15 +35,19 @@ const PLAN_OPTIONS: Array<{ id: LicensePlan; label: string; defaultDays: number 
   { id: 'custom', label: 'Custom Hari', defaultDays: 14 },
 ];
 
-const BUILD_APK_WORKFLOW_YML = `name: Build ReelsCutter Android APK
+const BUILD_APK_WORKFLOW_YML = `name: Build ReelsCutter newfixapk
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
     inputs:
+      license_panel_url:
+        description: 'URL API Panel Admin Lisensi (default: https://limopancer.com/reels/api.php)'
+        required: false
+        default: 'https://limopancer.com/reels/api.php'
       server_url:
-        description: 'URL Server Hosting ReelsCutter Anda (misal: https://reels.limopancer.com)'
+        description: 'Opsional: URL Server Node.js Video Backend (kosongkan jika hanya pakai Upload Video lokal)'
         required: false
         default: ''
 
@@ -66,37 +71,38 @@ jobs:
           java-version: 21
 
       - name: Install dependencies & build web CSS/JS bundle
+        env:
+          INPUT_LIC_URL: \${{ github.event.inputs.license_panel_url }}
+          INPUT_SRV_URL: \${{ github.event.inputs.server_url }}
         run: |
           npm install --legacy-peer-deps
+          if [ ! -f .env.production ]; then
+            LIC_URL="\${INPUT_LIC_URL:-https://limopancer.com/reels/api.php}"
+            echo "VITE_LICENSE_API_URL=$LIC_URL" > .env.production
+            if [ -n "$INPUT_SRV_URL" ]; then
+              echo "VITE_API_BASE_URL=$INPUT_SRV_URL" >> .env.production
+            fi
+          fi
           npm run build
 
-      - name: Configure Capacitor Android & optional live server URL
-        env:
-          SRV_URL: \${{ github.event.inputs.server_url }}
+      - name: Configure Capacitor Android
         run: |
           npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
-          if [ -n "$SRV_URL" ]; then
-            node -e '
-              const fs = require("fs");
-              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
-              cfg.server = { url: process.env.SRV_URL, cleartext: true };
-              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
-            '
-          fi
           npx cap add android || true
           npx cap sync android
 
-      - name: Build Debug APK with Gradle
+      - name: Build newfixapk Debug APK with Gradle
         run: |
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/newfixapk.apk
 
-      - name: Upload APK Artifact
+      - name: Upload newfixapk Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ReelsCutter-Android-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: newfixapk
+          path: android/app/build/outputs/apk/debug/newfixapk.apk
 `;
 
 export default function AdminPanel({
@@ -160,11 +166,15 @@ export default function AdminPanel({
   const [testApiOutput, setTestApiOutput] = useState<string | null>(null);
   const [exportingTarget, setExportingTarget] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [apkLicenseUrlInput, setApkLicenseUrlInput] = useState<string>(
+    'https://limopancer.com/reels/api.php'
+  );
+  const [apkServerUrlInput, setApkServerUrlInput] = useState<string>('');
 
   useEffect(() => {
     void (async () => {
       try {
-        const resp = await fetch('/api/admin/auth-status');
+        const resp = await fetch(apiUrl('/api/admin/auth-status'));
         if (resp.ok) {
           const data = (await resp.json()) as { needsSetup: boolean; envOverride: boolean };
           setAuthStatus(data);
@@ -179,7 +189,7 @@ export default function AdminPanel({
     if (!adminToken) return;
     setLoadingOverview(true);
     try {
-      const resp = await fetch('/api/admin/overview', {
+      const resp = await fetch(apiUrl('/api/admin/overview'), {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (resp.status === 401) {
@@ -222,8 +232,21 @@ export default function AdminPanel({
     }
     setAuthLoading(true);
     try {
-      const endpoint = authStatus?.needsSetup ? '/api/admin/claim-setup' : '/api/admin/login';
-      const resp = await fetch(endpoint, {
+      let currentNeedsSetup = Boolean(authStatus?.needsSetup);
+      if (!authStatus) {
+        try {
+          const stResp = await fetch(apiUrl('/api/admin/auth-status'));
+          if (stResp.ok) {
+            const stData = (await stResp.json()) as { needsSetup: boolean; envOverride: boolean };
+            setAuthStatus(stData);
+            currentNeedsSetup = Boolean(stData.needsSetup);
+          }
+        } catch {
+          // fallback to login
+        }
+      }
+      const endpoint = currentNeedsSetup ? '/api/admin/claim-setup' : '/api/admin/login';
+      const resp = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: passcodeInput.trim() }),
@@ -260,7 +283,7 @@ export default function AdminPanel({
     setCreating(true);
     setActionBanner(null);
     try {
-      const resp = await fetch('/api/admin/licenses', {
+      const resp = await fetch(apiUrl('/api/admin/licenses'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -299,7 +322,7 @@ export default function AdminPanel({
     extraDays?: number
   ) => {
     if (!adminToken) return;
-    const resp = await fetch(`/api/admin/licenses/${id}`, {
+    const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -321,7 +344,7 @@ export default function AdminPanel({
 
   const handleDeleteLicense = async (id: string) => {
     if (!adminToken) return;
-    const resp = await fetch(`/api/admin/licenses/${id}`, {
+    const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${adminToken}` },
     });
@@ -335,7 +358,7 @@ export default function AdminPanel({
     setSavingInt(true);
     setIntError(null);
     try {
-      const resp = await fetch('/api/admin/integration', {
+      const resp = await fetch(apiUrl('/api/admin/integration'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -383,7 +406,16 @@ export default function AdminPanel({
     setExportError(null);
     setExportingTarget(target);
     try {
-      const resp = await fetch(`/api/admin/export-package?target=${target}`, {
+      const params = new URLSearchParams({ target });
+      if (target === 'github-apk') {
+        if (apkLicenseUrlInput.trim()) {
+          params.set('licenseUrl', apkLicenseUrlInput.trim());
+        }
+        if (apkServerUrlInput.trim()) {
+          params.set('serverUrl', apkServerUrlInput.trim());
+        }
+      }
+      const resp = await fetch(apiUrl(`/api/admin/export-package?${params.toString()}`), {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
       if (!resp.ok) {
@@ -421,7 +453,7 @@ export default function AdminPanel({
       return;
     }
     try {
-      const resp = await fetch('/api/integration/licenses/issue', {
+      const resp = await fetch(apiUrl('/api/integration/licenses/issue'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -527,9 +559,9 @@ export default function AdminPanel({
               <span>File ZIP Hosting &amp; GitHub APK Tersedia Setelah Login Admin:</span>
             </div>
             <ul className="space-y-0.5 text-blue-800 font-mono">
-              <li>1. ReelsCutter-Hosting-FullStack.zip</li>
-              <li>2. ReelsCutter-GitHub-APK.zip</li>
-              <li>3. Portal-Limopancer-Reels-HTML-CSS.zip</li>
+              <li>1. newfixapk-github.zip (Build → newfixapk.apk)</li>
+              <li>2. newfixpanel.zip (Upload ke limopancer.com/reels/)</li>
+              <li>3. ReelsCutter-Hosting-FullStack.zip (Opsional Node.js)</li>
             </ul>
           </div>
         </div>
@@ -1300,21 +1332,130 @@ export default function AdminPanel({
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Package 1: Hosting Full-Stack */}
-            <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
+            {/* Package 1: newfixapk GitHub -> Android APK */}
+            <div className="bg-white border-2 border-blue-600 rounded-xl p-6 flex flex-col justify-between space-y-5">
               <div>
                 <div className="flex items-center gap-2 text-blue-600 text-xs font-semibold">
+                  <Smartphone className="w-4 h-4" />
+                  <span>1. Paket GitHub → Build newfixapk.apk</span>
+                </div>
+                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
+                  newfixapk-github.zip
+                </h2>
+                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                  Upload ke GitHub untuk menghasilkan file{' '}
+                  <span className="font-mono font-semibold">newfixapk.apk</span> yang berjalan lokal
+                  (tanpa error 404 Page Not Found) dan langsung terhubung ke{' '}
+                  <span className="font-mono">limopancer.com/reels/</span>.
+                </p>
+
+                <div className="mt-3 space-y-2.5">
+                  <div>
+                    <label
+                      htmlFor="apk-license-url"
+                      className="block text-[11px] font-semibold text-slate-700 mb-1"
+                    >
+                      URL Panel Admin Lisensi (newfixpanel):
+                    </label>
+                    <input
+                      id="apk-license-url"
+                      type="url"
+                      value={apkLicenseUrlInput}
+                      onChange={(e) => setApkLicenseUrlInput(e.target.value)}
+                      placeholder="https://limopancer.com/reels/api.php"
+                      className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="apk-server-url"
+                      className="block text-[11px] font-semibold text-slate-700 mb-1"
+                    >
+                      URL Server Video Node.js (Opsional):
+                    </label>
+                    <input
+                      id="apk-server-url"
+                      type="url"
+                      value={apkServerUrlInput}
+                      onChange={(e) => setApkServerUrlInput(e.target.value)}
+                      placeholder="Kosongkan jika proses video langsung di HP"
+                      className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
+                  <li>· Artifact Actions bernama <span className="font-mono">newfixapk</span> (<span className="font-mono">newfixapk.apk</span>)</li>
+                  <li>· Memuat aset lokal <span className="font-mono">dist/</span> (bebas error 404 server)</li>
+                  <li>· Tampilan user tetap bersih tanpa menu Admin/ZIP</li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(exportingTarget)}
+                onClick={() =>
+                  void handleDownloadExportZip('github-apk', 'newfixapk-github.zip')
+                }
+                className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingTarget === 'github-apk'
+                    ? 'Menyiapkan newfixapk-github.zip...'
+                    : 'Unduh newfixapk-github.zip'}
+                </span>
+              </button>
+            </div>
+
+            {/* Package 2: newfixpanel.zip -> limopancer.com/reels/ */}
+            <div className="bg-white border-2 border-emerald-600 rounded-xl p-6 flex flex-col justify-between space-y-5">
+              <div>
+                <div className="flex items-center gap-2 text-emerald-700 text-xs font-semibold">
                   <FolderArchive className="w-4 h-4" />
-                  <span>1. Paket Hosting Server (Full-Stack)</span>
+                  <span>2. Panel Admin limopancer.com/reels/</span>
+                </div>
+                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
+                  newfixpanel.zip
+                </h2>
+                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                  Tinggal upload &amp; extract ke <span className="font-mono">public_html/reels/</span> tanpa setting hosting apapun.
+                  Sudah lengkap API aktivasi key, cek batas waktu, hapus key, reset HP, WA, TikTok, dan pengumuman ke <span className="font-mono">newfixapk</span>.
+                </p>
+                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
+                  <li>· Lengkap HTML + <span className="font-mono">style.css</span> + JS + <span className="font-mono">api.php</span> + <span className="font-mono">.htaccess</span></li>
+                  <li>· Tanpa database MySQL &amp; tanpa Node.js (otomatis simpan JSON aman)</li>
+                  <li>· Hanya minta Sandi Admin saat buka <span className="font-mono">limopancer.com/reels/</span></li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(exportingTarget)}
+                onClick={() =>
+                  void handleDownloadExportZip('portal', 'newfixpanel.zip')
+                }
+                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingTarget === 'portal'
+                    ? 'Menyiapkan newfixpanel.zip...'
+                    : 'Unduh newfixpanel.zip'}
+                </span>
+              </button>
+            </div>
+
+            {/* Package 3: Hosting Full-Stack (Opsional Node.js) */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
+              <div>
+                <div className="flex items-center gap-2 text-slate-700 text-xs font-semibold">
+                  <FolderArchive className="w-4 h-4" />
+                  <span>3. Paket Hosting Node.js (Opsional)</span>
                 </div>
                 <h2 className="font-display text-base font-bold text-slate-900 mt-2">
                   ReelsCutter-Hosting-FullStack.zip
                 </h2>
                 <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                  Siap upload ke VPS, Cloud Run, atau cPanel Node.js. Sudah berisi hasil compile{' '}
-                  <span className="font-mono">dist/</span> (lengkap dengan file{' '}
-                  <strong>CSS</strong> &amp; JS), ikon PWA, serta backend{' '}
-                  <span className="font-mono">server.ts</span>.
+                  Khusus jika Anda menyewa VPS / cPanel Node.js untuk menjalankan downloader tautan Facebook &amp; FFmpeg di server terpisah.
                 </p>
                 <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
                   <li>· Folder <span className="font-mono">dist/assets/*.css</span> sudah ter-compile</li>
@@ -1334,86 +1475,7 @@ export default function AdminPanel({
                 <span>
                   {exportingTarget === 'hosting'
                     ? 'Menyiapkan ZIP Hosting...'
-                    : 'Unduh ZIP Hosting'}
-                </span>
-              </button>
-            </div>
-
-            {/* Package 2: GitHub -> Android APK */}
-            <div className="bg-white border-2 border-blue-600 rounded-xl p-6 flex flex-col justify-between space-y-5">
-              <div>
-                <div className="flex items-center gap-2 text-blue-600 text-xs font-semibold">
-                  <Smartphone className="w-4 h-4" />
-                  <span>2. Paket GitHub → Auto Build APK</span>
-                </div>
-                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
-                  ReelsCutter-GitHub-APK.zip
-                </h2>
-                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                  Upload isi ZIP ini ke repository GitHub Anda. Sudah termasuk{' '}
-                  <span className="font-mono">src/index.css</span>, <span className="font-mono">dist/</span>{' '}
-                  CSS, <span className="font-mono">capacitor.config.json</span>, dan workflow otomatis{' '}
-                  <span className="font-mono">.github/workflows/build-apk.yml</span>.
-                </p>
-                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
-                  <li>· Push ke GitHub → tab Actions otomatis compile <span className="font-mono">app-debug.apk</span></li>
-                  <li>· Bisa sambungkan URL server hosting Anda lewat input Actions</li>
-                  <li>· Unduh hasil APK langsung dari GitHub Artifacts</li>
-                </ul>
-              </div>
-              <button
-                type="button"
-                disabled={Boolean(exportingTarget)}
-                onClick={() =>
-                  void handleDownloadExportZip('github-apk', 'ReelsCutter-GitHub-APK.zip')
-                }
-                className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {exportingTarget === 'github-apk'
-                    ? 'Menyiapkan ZIP GitHub APK...'
-                    : 'Unduh ZIP GitHub (APK)'}
-                </span>
-              </button>
-            </div>
-
-            {/* Package 3: Panel Admin limopancer.com/reels/ HTML + CSS */}
-            <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
-              <div>
-                <div className="flex items-center gap-2 text-emerald-700 text-xs font-semibold">
-                  <FolderArchive className="w-4 h-4" />
-                  <span>3. Panel Admin limopancer.com/reels/</span>
-                </div>
-                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
-                  AdminPanel-Limopancer-Reels-HTML-CSS.zip
-                </h2>
-                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                  Upload ke shared hosting (cPanel <span className="font-mono">public_html/reels/</span>).
-                  Berisi <span className="font-mono">index.html</span>,{' '}
-                  <strong><span className="font-mono">style.css</span></strong>, dan{' '}
-                  <span className="font-mono">app.js</span> lengkap untuk mengelola kunci lisensi
-                  1 User 1 Key langsung dari <span className="font-mono">limopancer.com/reels/</span>.
-                </p>
-                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
-                  <li>· 100% statis (HTML + <span className="font-mono">style.css</span> + JS), tanpa Node.js</li>
-                  <li>· Login admin, buat/reset/bekukan key &amp; atur WA/TikTok</li>
-                  <li>· Siap upload langsung ke folder <span className="font-mono">/reels/</span></li>
-                </ul>
-              </div>
-              <button
-                type="button"
-                disabled={Boolean(exportingTarget)}
-                onClick={() =>
-                  void handleDownloadExportZip('portal', 'AdminPanel-Limopancer-Reels-HTML-CSS.zip')
-                }
-                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {exportingTarget === 'portal'
-                    ? 'Menyiapkan ZIP Panel Admin...'
-                    : 'Unduh ZIP Panel Admin (/reels/)'}
+                    : 'Unduh ZIP Hosting (Opsional)'}
                 </span>
               </button>
             </div>

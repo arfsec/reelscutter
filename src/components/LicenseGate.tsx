@@ -9,6 +9,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { ActiveLicenseSession, PublicLicenseInfo } from '../types';
+import { licenseUrl, parseJsonSafe } from '../utils/apiBase';
 import { getDeviceIdentity } from '../utils/deviceFingerprint';
 
 interface LicenseGateProps {
@@ -41,9 +42,9 @@ export default function LicenseGate({ onActivated }: LicenseGateProps) {
 
     void (async () => {
       try {
-        const resp = await fetch('/api/license/public-info');
+        const resp = await fetch(licenseUrl('/api/license/public-info'));
         if (resp.ok) {
-          const data = (await resp.json()) as Partial<PublicLicenseInfo>;
+          const data = await parseJsonSafe<Partial<PublicLicenseInfo>>(resp);
           setPublicInfo((prev) => ({
             ...prev,
             ...data,
@@ -66,7 +67,7 @@ export default function LicenseGate({ onActivated }: LicenseGateProps) {
     setLoading(true);
     try {
       const identity = deviceId ? { deviceId, deviceLabel } : await getDeviceIdentity();
-      const resp = await fetch('/api/license/activate', {
+      const resp = await fetch(licenseUrl('/api/license/activate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -75,18 +76,22 @@ export default function LicenseGate({ onActivated }: LicenseGateProps) {
           deviceLabel: identity.deviceLabel,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await parseJsonSafe<{
         token?: string;
         license?: ActiveLicenseSession;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok || !data.token || !data.license) {
         setError(data.error || 'Kode lisensi tidak valid atau gagal diaktifkan.');
         return;
       }
       onActivated(data.token, data.license);
-    } catch {
-      setError('Gagal terhubung ke server lisensi. Periksa koneksi Anda.');
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Gagal terhubung ke server lisensi. Periksa koneksi internet Anda.'
+      );
     } finally {
       setLoading(false);
     }

@@ -10,6 +10,11 @@ const execFileAsync = promisify(execFile);
 
 export type ExportPackageTarget = 'hosting' | 'github-apk' | 'portal';
 
+export interface ExportPackageOptions {
+  licensePanelUrl?: string;
+  videoServerUrl?: string;
+}
+
 function getLatestMtimeMs(targetPath: string): number {
   if (!fs.existsSync(targetPath)) return 0;
   const stat = fs.statSync(targetPath);
@@ -72,6 +77,14 @@ function addDirectoryFiltered(
   }
 }
 
+function escapeHtmlAttr(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function buildStandaloneAdminReelsFiles(): {
   html: string;
   css: string;
@@ -81,17 +94,17 @@ function buildStandaloneAdminReelsFiles(): {
   readme: string;
 } {
   const info = getPublicLicenseInfo();
-  const defaultWa = info.contactWhatsapp || '';
-  const defaultTiktok = info.contactTiktok || '';
-  const defaultSite = info.portalUrl || 'https://limopancer.com';
-  const defaultAnnouncement = info.announcement || '';
+  const defaultWa = escapeHtmlAttr(info.contactWhatsapp || '');
+  const defaultTiktok = escapeHtmlAttr(info.contactTiktok || '');
+  const defaultSite = escapeHtmlAttr(info.portalUrl || 'https://limopancer.com');
+  const defaultAnnouncement = escapeHtmlAttr(info.announcement || '');
 
   const html = `<!doctype html>
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Panel Admin ReelsCutter — limopancer.com/reels/</title>
+    <title>newfixpanel · Panel Admin ReelsCutter (limopancer.com/reels/)</title>
     <meta
       name="description"
       content="Panel Admin Sewa Lisensi ReelsCutter (1 User 1 Key) untuk limopancer.com/reels/"
@@ -102,7 +115,7 @@ function buildStandaloneAdminReelsFiles(): {
     <header class="topbar">
       <div class="container topbar-inner">
         <div>
-          <span class="brand">Panel Admin ReelsCutter</span>
+          <span class="brand">newfixpanel · Panel Admin ReelsCutter</span>
           <span class="subbrand">limopancer.com/reels/</span>
         </div>
         <div id="topbar-actions" class="topbar-actions hidden">
@@ -113,13 +126,13 @@ function buildStandaloneAdminReelsFiles(): {
     </header>
 
     <main class="container page-main">
-      <!-- LOGIN CARD (Tanpa Setting URL / Hosting) -->
+      <!-- ADMIN LOGIN (Hanya Sandi Admin, bersih & langsung pakai) -->
       <section id="auth-section" class="auth-wrap">
         <div class="card auth-card">
-          <p class="eyebrow">Panel Admin · limopancer.com/reels/</p>
-          <h1 id="auth-heading">Masuk Panel Admin Sewa Lisensi</h1>
+          <p class="eyebrow">newfixpanel · limopancer.com/reels/</p>
+          <h1 id="auth-heading">Masuk Panel Admin</h1>
           <p id="auth-desc" class="muted">
-            Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), reset perangkat, nomor WhatsApp, TikTok, dan pengumuman user.
+            Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), batas waktu sewa, reset perangkat, nomor WhatsApp, TikTok, dan pengumuman user.
           </p>
 
           <form id="auth-form" class="stack-form">
@@ -166,24 +179,25 @@ function buildStandaloneAdminReelsFiles(): {
         </div>
 
         <div id="banner-msg" class="alert alert-success hidden"></div>
+        <div id="banner-err" class="alert alert-error hidden"></div>
 
         <div class="tabs">
-          <button type="button" class="tab-btn active" data-tab="licenses">Kelola Lisensi (1 Key)</button>
-          <button type="button" class="tab-btn" data-tab="settings">WA, TikTok, Pengumuman &amp; API</button>
-          <button type="button" class="tab-btn" data-tab="packages">Hubungkan ke App &amp; APK</button>
+          <button type="button" class="tab-btn active" data-tab="licenses">Kelola Lisensi &amp; Batas Waktu</button>
+          <button type="button" class="tab-btn" data-tab="settings">WA, TikTok, Pengumuman &amp; Sandi</button>
+          <button type="button" class="tab-btn" data-tab="packages">Status Koneksi newfixapk</button>
         </div>
 
         <!-- TAB: LICENSES -->
         <div id="tab-licenses" class="tab-panel">
           <div class="grid-main">
             <form id="create-license-form" class="card stack-form">
-              <h2>Terbitkan Kunci Lisensi Baru</h2>
+              <h2>Buat Kunci Lisensi Baru</h2>
               <div class="field">
-                <label for="cust-name">Nama Penyewa</label>
+                <label for="cust-name">Nama / Catatan Penyewa</label>
                 <input id="cust-name" type="text" required placeholder="Contoh: Budi Santoso" />
               </div>
               <div class="field">
-                <label for="cust-contact">WhatsApp / Email Penyewa</label>
+                <label for="cust-contact">WhatsApp / Email Penyewa (Opsional)</label>
                 <input id="cust-contact" type="text" placeholder="0812xxxx / email" />
               </div>
               <div class="field">
@@ -203,15 +217,16 @@ function buildStandaloneAdminReelsFiles(): {
                 </div>
                 <div class="field">
                   <label for="daily-limit">Kuota/Hr</label>
-                  <input id="daily-limit" type="number" min="0" max="1000" value="20" />
+                  <input id="daily-limit" type="number" min="0" max="1000" value="20" title="0 = Unlimited" />
                 </div>
                 <div class="field">
                   <label for="batch-count">Jumlah</label>
                   <input id="batch-count" type="number" min="1" max="20" value="1" />
                 </div>
               </div>
+              <p class="muted">Kuota/Hr = 0 berarti tanpa batas harian. Masa aktif mulai berjalan saat user login memakai key.</p>
               <div class="field">
-                <label for="lic-notes">Catatan (Opsional)</label>
+                <label for="lic-notes">Catatan Order (Opsional)</label>
                 <input id="lic-notes" type="text" placeholder="Transfer BCA / Order #101" />
               </div>
               <button type="submit" class="btn btn-primary full">Buat Kunci Lisensi</button>
@@ -232,7 +247,7 @@ function buildStandaloneAdminReelsFiles(): {
                   <thead>
                     <tr>
                       <th>Kunci &amp; Penyewa</th>
-                      <th>Masa Sewa</th>
+                      <th>Batas Waktu</th>
                       <th>Perangkat (1 Key)</th>
                       <th>Kuota</th>
                       <th>Status</th>
@@ -246,11 +261,11 @@ function buildStandaloneAdminReelsFiles(): {
           </div>
         </div>
 
-        <!-- TAB: SETTINGS & API -->
+        <!-- TAB: SETTINGS & ADMIN PASSWORD -->
         <div id="tab-settings" class="tab-panel hidden">
           <div class="grid-2">
             <form id="settings-form" class="card stack-form">
-              <h2>Pengaturan Kontak Admin &amp; Pengumuman User</h2>
+              <h2>Pengaturan WA Admin, TikTok &amp; Pengumuman User</h2>
               <div class="field">
                 <label for="set-wa">Nomor / Link WhatsApp Admin</label>
                 <input id="set-wa" type="text" value="${defaultWa}" placeholder="6281234567890" />
@@ -267,69 +282,85 @@ function buildStandaloneAdminReelsFiles(): {
                 <label for="set-announcement">Pengumuman ke User (Kosongkan untuk sembunyikan)</label>
                 <textarea id="set-announcement" rows="3" maxlength="400" placeholder="Tulis pengumuman untuk user aplikasi...">${defaultAnnouncement}</textarea>
               </div>
-              <div class="field">
-                <label for="webhook-url">Webhook Notifikasi (Opsional, HTTPS)</label>
-                <input id="webhook-url" type="url" placeholder="https://limopancer.com/reels/webhook" />
-              </div>
-              <button type="submit" class="btn btn-dark full">Simpan Pengaturan</button>
+              <button type="submit" class="btn btn-dark full">Simpan Kontak &amp; Pengumuman</button>
             </form>
 
-            <div class="card stack-form">
-              <h2>Koneksi Integrasi &amp; Sinkronisasi App</h2>
-              <p class="muted">
-                Endpoint verifikasi panel ini agar aplikasi ReelsCutter (VPS / Node.js / APK) langsung membaca kunci lisensi, WA, TikTok, dan pengumuman dari <code>limopancer.com/reels/</code>:
-              </p>
-              <div class="code-box mono" id="verify-endpoint-box"></div>
-              <div class="code-box mono" id="int-key-preview">LP-INT-••••</div>
-              <button id="btn-regen-key" type="button" class="btn btn-outline">Buat / Lihat Key Integrasi</button>
-              <div class="endpoint-list">
-                <div><code>POST ?route=/api/integration/licenses/verify</code> — Verifikasi 1 User 1 Key</div>
-                <div><code>POST ?route=/api/integration/licenses/issue</code> — Terbitkan lisensi otomatis</div>
-                <div><code>GET ?route=/api/license/public-info</code> — Sinkron WA, TikTok &amp; Pengumuman</div>
+            <div class="stack-form">
+              <form id="password-form" class="card stack-form">
+                <h2>Ganti Sandi Admin</h2>
+                <div class="field">
+                  <label for="old-pass">Sandi Admin Lama</label>
+                  <input id="old-pass" type="password" required minlength="6" placeholder="Sandi saat ini" />
+                </div>
+                <div class="field">
+                  <label for="new-pass">Sandi Admin Baru</label>
+                  <input id="new-pass" type="password" required minlength="6" placeholder="Minimal 6 karakter" />
+                </div>
+                <button type="submit" class="btn btn-outline full">Perbarui Sandi Admin</button>
+              </form>
+
+              <div class="card stack-form">
+                <h2>API Integrasi (Opsional)</h2>
+                <div class="code-box mono" id="verify-endpoint-box"></div>
+                <div class="code-box mono" id="int-key-preview">LP-INT-••••</div>
+                <button id="btn-regen-key" type="button" class="btn btn-outline">Buat / Lihat Key Integrasi</button>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- TAB: CONNECT TO APP -->
+        <!-- TAB: CONNECTION INFO FOR NEWFIXAPK -->
         <div id="tab-packages" class="tab-panel hidden">
           <div class="grid-2">
             <div class="card stack-form">
-              <h2>1. Hubungkan Aplikasi User ke limopancer.com/reels/</h2>
+              <h2>Koneksi Langsung newfixapk ↔ limopancer.com/reels/</h2>
               <p class="muted">
-                Pada Panel Admin aplikasi ReelsCutter Anda (tab <strong>WA, TikTok, Pengumuman &amp; API</strong>), pilih <strong>Mode Pusat (Remote API)</strong> lalu tempel URL Endpoint Verifikasi dan Key Integrasi dari tab sebelah.
+                Aplikasi Android <strong>newfixapk.apk</strong> sudah terhubung otomatis ke endpoint PHP di folder ini (<code>api.php</code>). Anda tidak perlu setup VPS/Node.js atau database MySQL.
               </p>
-              <p class="muted">
-                Setelah terhubung, setiap key yang Anda buat/reset di <code>limopancer.com/reels/</code> serta nomor WA, TikTok, dan Pengumuman ke User otomatis aktif di aplikasi user dan APK.
-              </p>
+              <div class="endpoint-list">
+                <div><code>GET ?route=/api/license/public-info</code> — WA, TikTok &amp; Pengumuman ke APK</div>
+                <div><code>POST ?route=/api/license/activate</code> — Login &amp; kunci 1 User 1 Key di APK</div>
+                <div><code>GET ?route=/api/license/me</code> — Cek status aktif, masa sewa &amp; hapus/blokir</div>
+                <div><code>POST ?route=/api/license/consume</code> — Potong kuota harian saat proses video</div>
+              </div>
             </div>
             <div class="card stack-form">
-              <h2>2. Unduh ZIP dari Server Aplikasi (Opsional)</h2>
+              <h2>Panduan Cepat Kelola Key</h2>
               <p class="muted">
-                Jika Anda juga menjalankan server Node.js ReelsCutter terpisah dan ingin mengunduh ulang paket ZIP Hosting/APK dari sini, masukkan URL server tersebut:
+                1. Buat kunci baru di tab <strong>Kelola Lisensi &amp; Batas Waktu</strong>.<br />
+                2. Klik <strong>Salin Key</strong> lalu kirim ke penyewa.<br />
+                3. Penyewa cukup buka <strong>newfixapk</strong> dan memasukkan kunci tersebut.<br />
+                4. Jika penyewa ganti HP, klik <strong>Reset HP</strong>.<br />
+                5. Untuk mengubah batas waktu key, klik <strong>+7h</strong>, <strong>+30h</strong>, atau <strong>Atur Hari</strong>. Untuk memutus akses langsung, klik <strong>Bekukan</strong> atau <strong>Hapus</strong>.
               </p>
-              <div class="field">
-                <label for="remote-node-url">URL Server Node.js ReelsCutter (Opsional)</label>
-                <input id="remote-node-url" type="url" placeholder="https://app.limopancer.com" />
-              </div>
-              <button type="button" class="btn btn-dark full" data-export="hosting">
-                Unduh ReelsCutter-Hosting-FullStack.zip
-              </button>
-              <button type="button" class="btn btn-primary full" data-export="github-apk">
-                Unduh ReelsCutter-New-APK-GitHub.zip
-              </button>
             </div>
           </div>
         </div>
       </section>
     </main>
 
+    <!-- INLINE MODAL: ATUR BATAS WAKTU KEY -->
+    <div id="days-modal" class="modal-backdrop hidden">
+      <div class="card modal-card stack-form">
+        <h2>Atur Batas Waktu Key</h2>
+        <p id="days-modal-label" class="muted"></p>
+        <div class="field">
+          <label for="days-modal-input">Masa Aktif Baru (Hari, dihitung mulai sekarang)</label>
+          <input id="days-modal-input" type="number" min="1" max="3650" value="30" />
+        </div>
+        <div class="modal-actions">
+          <button id="days-modal-cancel" type="button" class="btn btn-outline">Batal</button>
+          <button id="days-modal-save" type="button" class="btn btn-primary">Simpan Batas Waktu</button>
+        </div>
+      </div>
+    </div>
+
     <script src="./app.js"></script>
   </body>
 </html>
 `;
 
-  const css = `/* Panel Admin ReelsCutter — limopancer.com/reels/ */
+  const css = `/* newfixpanel · Panel Admin ReelsCutter (limopancer.com/reels/) */
 :root {
   --bg: #f8fafc;
   --surface: #ffffff;
@@ -383,7 +414,7 @@ body {
 }
 
 .brand {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 800;
   letter-spacing: -0.02em;
 }
@@ -405,7 +436,7 @@ body {
 }
 
 .auth-wrap {
-  max-width: 460px;
+  max-width: 440px;
   margin: 40px auto;
 }
 
@@ -488,7 +519,7 @@ h2 {
 
 .grid-main {
   display: grid;
-  grid-template-columns: 360px minmax(0, 1fr);
+  grid-template-columns: 340px minmax(0, 1fr);
   gap: 24px;
   align-items: start;
 }
@@ -692,6 +723,7 @@ td {
 
 .right {
   text-align: right;
+  white-space: nowrap;
 }
 
 .mono {
@@ -706,6 +738,7 @@ td {
   background: #ffffff;
   cursor: pointer;
   margin-left: 4px;
+  margin-bottom: 3px;
 }
 
 .mini-btn.blue {
@@ -738,6 +771,28 @@ td {
   color: var(--muted);
 }
 
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 50;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 400px;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 @media (max-width: 960px) {
   .grid-main {
     grid-template-columns: 1fr;
@@ -751,18 +806,23 @@ td {
     needsSetup: false,
     licenses: [],
     statusFilter: 'all',
-    searchQuery: ''
+    searchQuery: '',
+    editingLicenseId: ''
   };
 
   function el(id) {
     return document.getElementById(id);
   }
 
-  function showBanner(msg) {
-    var b = el('banner-msg');
-    if (!b) return;
-    b.textContent = msg;
-    b.classList.remove('hidden');
+  function showBanner(msg, isError) {
+    var okBox = el('banner-msg');
+    var errBox = el('banner-err');
+    if (okBox) okBox.classList.add('hidden');
+    if (errBox) errBox.classList.add('hidden');
+    var target = isError ? errBox : okBox;
+    if (!target) return;
+    target.textContent = msg;
+    target.classList.remove('hidden');
   }
 
   function buildApiUrl(route) {
@@ -774,22 +834,31 @@ td {
     var headers = Object.assign({}, opts.headers || {});
     if (state.token) {
       headers['Authorization'] = 'Bearer ' + state.token;
+      headers['X-Admin-Token'] = state.token;
     }
     return fetch(buildApiUrl(route), Object.assign({}, opts, { headers: headers }));
+  }
+
+  async function safeJson(resp) {
+    try {
+      return await resp.json();
+    } catch (_) {
+      return {};
+    }
   }
 
   async function checkServerAuthStatus() {
     try {
       var resp = await fetch(buildApiUrl('/api/admin/auth-status'));
       if (resp.ok) {
-        var data = await resp.json();
+        var data = await safeJson(resp);
         state.needsSetup = Boolean(data.needsSetup);
         el('auth-heading').textContent = state.needsSetup
           ? 'Buat Sandi Admin Pertama Kali'
-          : 'Masuk Panel Admin Sewa Lisensi';
+          : 'Masuk Panel Admin';
         el('auth-desc').textContent = state.needsSetup
-          ? 'Hosting siap digunakan. Buat sandi admin baru (minimal 6 karakter) untuk mengunci panel admin ini.'
-          : 'Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), reset perangkat, WhatsApp, TikTok, dan pengumuman user.';
+          ? 'Panel siap digunakan. Buat sandi admin baru (min. 6 karakter) untuk mengunci panel admin ini.'
+          : 'Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), batas waktu sewa, WhatsApp, TikTok, dan pengumuman user.';
         el('passcode-label').textContent = state.needsSetup
           ? 'Buat Sandi Admin Baru'
           : 'Sandi Admin';
@@ -809,17 +878,20 @@ td {
       logoutAdmin();
       return;
     }
-    if (!resp.ok) return;
-    var data = await resp.json();
-    el('kpi-total').textContent = String(data.stats.totalLicenses || 0);
-    el('kpi-active').textContent = String(data.stats.activeLicenses || 0);
-    el('kpi-bound').textContent = String(data.stats.boundDevices || 0);
-    el('kpi-jobs').textContent = String(data.stats.jobsToday || 0);
+    if (!resp.ok) {
+      var errData = await safeJson(resp);
+      showBanner(errData.error || 'Gagal memuat data admin.', true);
+      return;
+    }
+    var data = await safeJson(resp);
+    el('kpi-total').textContent = String((data.stats && data.stats.totalLicenses) || 0);
+    el('kpi-active').textContent = String((data.stats && data.stats.activeLicenses) || 0);
+    el('kpi-bound').textContent = String((data.stats && data.stats.boundDevices) || 0);
+    el('kpi-jobs').textContent = String((data.stats && data.stats.jobsToday) || 0);
     state.licenses = Array.isArray(data.licenses) ? data.licenses : [];
     renderLicenses();
 
     if (data.integration) {
-      el('webhook-url').value = data.integration.webhookCallbackUrl || '';
       el('set-wa').value = data.integration.contactWhatsapp || '';
       el('set-tiktok').value = data.integration.contactTiktok || '';
       el('set-portal').value = data.integration.portalUrl || 'https://limopancer.com';
@@ -830,7 +902,7 @@ td {
     if (!basePage.endsWith('/')) basePage += '/';
     var verifyBox = el('verify-endpoint-box');
     if (verifyBox) {
-      verifyBox.textContent = basePage + 'api.php?route=/api/integration/licenses/verify';
+      verifyBox.textContent = basePage + 'api.php';
     }
   }
 
@@ -875,9 +947,12 @@ td {
       tdKey.appendChild(custLine);
 
       var tdDur = document.createElement('td');
-      tdDur.textContent = lic.expiresAt
-        ? 's/d ' + new Date(lic.expiresAt).toLocaleDateString('id-ID')
-        : lic.durationDays + ' hari';
+      if (lic.expiresAt) {
+        var rem = Math.max(0, Math.ceil((new Date(lic.expiresAt).getTime() - Date.now()) / 86400000));
+        tdDur.textContent = rem + 'h lagi (s/d ' + new Date(lic.expiresAt).toLocaleDateString('id-ID') + ')';
+      } else {
+        tdDur.textContent = lic.durationDays + ' hari (Belum aktif)';
+      }
 
       var tdDev = document.createElement('td');
       tdDev.textContent = lic.boundDeviceId ? (lic.boundDeviceLabel || 'Terkunci 1 Perangkat') : 'Belum terikat';
@@ -908,6 +983,9 @@ td {
       tdAct.appendChild(makeBtn('+30h', '', function () {
         licenseAction(lic.id, 'extend', 30);
       }));
+      tdAct.appendChild(makeBtn('Atur Hari', 'blue', function () {
+        openDaysModal(lic);
+      }));
       if (lic.boundDeviceId) {
         tdAct.appendChild(makeBtn('Reset HP', 'blue', function () {
           licenseAction(lic.id, 'reset-device');
@@ -919,7 +997,7 @@ td {
         })
       );
       tdAct.appendChild(makeBtn('Hapus', 'red', function () {
-        deleteLicense(lic.id);
+        deleteLicense(lic.id, lic.key);
       }));
 
       tr.appendChild(tdKey);
@@ -932,25 +1010,54 @@ td {
     });
   }
 
+  function openDaysModal(lic) {
+    state.editingLicenseId = lic.id;
+    el('days-modal-label').textContent = 'Kunci: ' + lic.key + ' (' + lic.customerName + ')';
+    el('days-modal-input').value = String(lic.durationDays || 30);
+    el('days-modal').classList.remove('hidden');
+  }
+
+  function closeDaysModal() {
+    state.editingLicenseId = '';
+    el('days-modal').classList.add('hidden');
+  }
+
+  el('days-modal-cancel').addEventListener('click', closeDaysModal);
+  el('days-modal-save').addEventListener('click', async function () {
+    if (!state.editingLicenseId) return;
+    var days = Math.max(1, Math.min(3650, Number(el('days-modal-input').value) || 30));
+    var id = state.editingLicenseId;
+    closeDaysModal();
+    await licenseAction(id, 'set-days', days);
+  });
+
   async function licenseAction(id, type, extraDays) {
-    var resp = await apiFetch('/api/admin/licenses/' + encodeURIComponent(id), {
-      method: 'PATCH',
+    var resp = await apiFetch('/api/admin/licenses/action', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: type, extraDays: extraDays })
+      body: JSON.stringify({ id: id, type: type, extraDays: extraDays })
     });
+    var data = await safeJson(resp);
     if (resp.ok) {
-      showBanner('Status lisensi berhasil diperbarui.');
+      showBanner('Status & batas waktu lisensi berhasil diperbarui.');
       await loadOverview();
+    } else {
+      showBanner(data.error || 'Gagal memperbarui lisensi.', true);
     }
   }
 
-  async function deleteLicense(id) {
-    var resp = await apiFetch('/api/admin/licenses/' + encodeURIComponent(id), {
-      method: 'DELETE'
+  async function deleteLicense(id, keyLabel) {
+    var resp = await apiFetch('/api/admin/licenses/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id })
     });
+    var data = await safeJson(resp);
     if (resp.ok) {
-      showBanner('Lisensi dihapus.');
+      showBanner('Lisensi ' + (keyLabel || '') + ' dihapus.');
       await loadOverview();
+    } else {
+      showBanner(data.error || 'Gagal menghapus lisensi.', true);
     }
   }
 
@@ -973,7 +1080,7 @@ td {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: passcode })
       });
-      var data = await resp.json();
+      var data = await safeJson(resp);
       if (!resp.ok || !data.token) {
         el('auth-error').textContent = data.error || 'Sandi admin salah.';
         el('auth-error').classList.remove('hidden');
@@ -1039,13 +1146,15 @@ td {
         notes: el('lic-notes').value.trim()
       })
     });
-    var data = await resp.json();
+    var data = await safeJson(resp);
     if (resp.ok && data.licenses && data.licenses.length) {
       el('cust-name').value = '';
       el('cust-contact').value = '';
       el('lic-notes').value = '';
-      showBanner('Berhasil terbitkan lisensi: ' + data.licenses[0].key);
+      showBanner('Berhasil buat kunci lisensi: ' + data.licenses[0].key);
       await loadOverview();
+    } else {
+      showBanner(data.error || 'Gagal membuat lisensi.', true);
     }
   });
 
@@ -1055,16 +1164,38 @@ td {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        webhookCallbackUrl: el('webhook-url').value.trim(),
         contactWhatsapp: el('set-wa').value.trim(),
         contactTiktok: el('set-tiktok').value.trim(),
         portalUrl: el('set-portal').value.trim(),
         announcement: el('set-announcement').value.trim()
       })
     });
+    var data = await safeJson(resp);
     if (resp.ok) {
       showBanner('Nomor WA Admin, TikTok Admin, dan Pengumuman ke User berhasil disimpan.');
       await loadOverview();
+    } else {
+      showBanner(data.error || 'Gagal menyimpan pengaturan.', true);
+    }
+  });
+
+  el('password-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var resp = await apiFetch('/api/admin/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        oldPasscode: el('old-pass').value.trim(),
+        newPasscode: el('new-pass').value.trim()
+      })
+    });
+    var data = await safeJson(resp);
+    if (resp.ok) {
+      el('old-pass').value = '';
+      el('new-pass').value = '';
+      showBanner('Sandi admin berhasil diperbarui.');
+    } else {
+      showBanner(data.error || 'Gagal mengganti sandi admin.', true);
     }
   });
 
@@ -1074,39 +1205,11 @@ td {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ regenerateKey: true })
     });
-    var data = await resp.json();
+    var data = await safeJson(resp);
     if (resp.ok && data.newlyGeneratedKey) {
       el('int-key-preview').textContent = data.newlyGeneratedKey;
       showBanner('Key integrasi baru dibuat (salin sekarang): ' + data.newlyGeneratedKey);
     }
-  });
-
-  document.querySelectorAll('[data-export]').forEach(function (btn) {
-    btn.addEventListener('click', async function () {
-      var nodeUrl = (el('remote-node-url').value || '').trim().replace(/\\/$/, '');
-      if (!nodeUrl) {
-        showBanner('Isi URL Server Node.js ReelsCutter terlebih dahulu jika ingin mengunduh ZIP App/APK dari sini.');
-        return;
-      }
-      var target = btn.getAttribute('data-export');
-      var extraQuery = target === 'github-apk' ? '&serverUrl=' + encodeURIComponent(nodeUrl) : '';
-      var resp = await fetch(nodeUrl + '/api/admin/export-package?target=' + encodeURIComponent(target) + extraQuery, {
-        headers: state.token ? { Authorization: 'Bearer ' + state.token } : {}
-      });
-      if (!resp.ok) {
-        showBanner('Gagal mengunduh ZIP dari server tersebut (pastikan sandi admin sama atau login langsung di server app).');
-        return;
-      }
-      var blob = await resp.blob();
-      var url = URL.createObjectURL(blob);
-      var a = document.createElement('a');
-      a.href = url;
-      a.download = target === 'github-apk' ? 'ReelsCutter-New-APK-GitHub.zip' : 'ReelsCutter-Hosting-FullStack.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
-    });
   });
 
   void checkServerAuthStatus();
@@ -1117,18 +1220,11 @@ td {
 declare(strict_types=1);
 
 header('Content-Type: application/json; charset=utf-8');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token, X-License-Token, X-Integration-Key, Range');
 
-$origin = isset($_SERVER['HTTP_ORIGIN']) ? trim((string)$_SERVER['HTTP_ORIGIN']) : '';
-if ($origin !== '') {
-  header('Access-Control-Allow-Origin: ' . $origin);
-  header('Vary: Origin');
-  header('Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS');
-  header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Integration-Key');
-} else {
-  header('Access-Control-Allow-Origin: *');
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS') {
   http_response_code(204);
   exit;
 }
@@ -1166,6 +1262,18 @@ function getHeaderValue(string $name): string {
         return trim((string)$v);
       }
     }
+  }
+  return '';
+}
+
+function extractBearerOrCustomToken(string $customHeaderName): string {
+  $custom = getHeaderValue($customHeaderName);
+  if ($custom !== '') {
+    return $custom;
+  }
+  $auth = getHeaderValue('Authorization');
+  if (stripos($auth, 'Bearer ') === 0) {
+    return trim(substr($auth, 7));
   }
   return '';
 }
@@ -1253,6 +1361,20 @@ function defaultStore(): array {
   ];
 }
 
+function saveStore(string $path, array $store): void {
+  $fp = @fopen($path, 'c+');
+  if ($fp === false) {
+    sendJson(500, ['error' => 'Gagal menulis file data/licenses.json. Periksa izin tulis folder /reels/data/.']);
+  }
+  flock($fp, LOCK_EX);
+  ftruncate($fp, 0);
+  rewind($fp);
+  fwrite($fp, json_encode($store, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+  fflush($fp);
+  flock($fp, LOCK_UN);
+  fclose($fp);
+}
+
 function loadStore(string $path): array {
   if (!file_exists($path)) {
     $init = defaultStore();
@@ -1278,20 +1400,6 @@ function loadStore(string $path): array {
   return $decoded;
 }
 
-function saveStore(string $path, array $store): void {
-  $fp = fopen($path, 'c+');
-  if ($fp === false) {
-    sendJson(500, ['error' => 'Gagal menulis file data/licenses.json. Periksa izin tulis folder /reels/data/.']);
-  }
-  flock($fp, LOCK_EX);
-  ftruncate($fp, 0);
-  rewind($fp);
-  fwrite($fp, json_encode($store, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-  fflush($fp);
-  flock($fp, LOCK_UN);
-  fclose($fp);
-}
-
 function signToken(array $payload, int $ttlSeconds, string $secret): string {
   $payload['exp'] = time() + $ttlSeconds;
   $encoded = base64UrlEncode((string)json_encode($payload));
@@ -1314,11 +1422,7 @@ function verifyToken(string $token, string $secret): ?array {
 }
 
 function requireAdmin(array $store): void {
-  $auth = getHeaderValue('Authorization');
-  $token = '';
-  if (stripos($auth, 'Bearer ') === 0) {
-    $token = trim(substr($auth, 7));
-  }
+  $token = extractBearerOrCustomToken('X-Admin-Token');
   if ($token === '') {
     sendJson(401, ['error' => 'Sesi admin berakhir. Silakan login kembali.']);
   }
@@ -1357,6 +1461,24 @@ function refreshLicenseFields(array &$lic): bool {
   return $dirty;
 }
 
+function buildLicenseSessionPayload(array $lic): array {
+  $expiresAt = !empty($lic['expiresAt']) ? (string)$lic['expiresAt'] : gmdate('c', time() + 86400);
+  $expTs = strtotime($expiresAt);
+  $daysRemaining = $expTs !== false ? max(0, (int)ceil(($expTs - time()) / 86400)) : (int)($lic['durationDays'] ?? 30);
+  return [
+    'id' => (string)$lic['id'],
+    'key' => (string)$lic['key'],
+    'customerName' => (string)($lic['customerName'] ?? 'Penyewa ReelsCutter'),
+    'plan' => (string)($lic['plan'] ?? 'monthly'),
+    'durationDays' => (int)($lic['durationDays'] ?? 30),
+    'expiresAt' => $expiresAt,
+    'daysRemaining' => $daysRemaining,
+    'dailyLimit' => (int)($lic['dailyLimit'] ?? 0),
+    'usageCountToday' => (int)($lic['usageCountToday'] ?? 0),
+    'boundDeviceLabel' => (string)($lic['boundDeviceLabel'] ?? 'Perangkat Aktif'),
+  ];
+}
+
 function getJsonBody(): array {
   $raw = file_get_contents('php://input');
   if (!is_string($raw) || trim($raw) === '') return [];
@@ -1364,7 +1486,48 @@ function getJsonBody(): array {
   return is_array($decoded) ? $decoded : [];
 }
 
-$method = strtoupper((string)$_SERVER['REQUEST_METHOD']);
+function applyLicenseMutation(array &$lic, string $type, int $daysInput): void {
+  if ($type === 'extend') {
+    $extra = max(1, min(3650, $daysInput > 0 ? $daysInput : 30));
+    $baseTs = time();
+    if (!empty($lic['expiresAt'])) {
+      $parsed = strtotime((string)$lic['expiresAt']);
+      if ($parsed !== false && $parsed > $baseTs) {
+        $baseTs = $parsed;
+      }
+    }
+    $lic['expiresAt'] = gmdate('c', $baseTs + ($extra * 86400));
+    $lic['durationDays'] = (int)($lic['durationDays'] ?? 30) + $extra;
+    if (($lic['status'] ?? '') === 'expired') {
+      $lic['status'] = 'active';
+    }
+  } elseif ($type === 'set-days') {
+    $exactDays = max(1, min(3650, $daysInput > 0 ? $daysInput : 30));
+    $lic['durationDays'] = $exactDays;
+    if (!empty($lic['activatedAt'])) {
+      $lic['expiresAt'] = gmdate('c', time() + ($exactDays * 86400));
+    }
+    if (($lic['status'] ?? '') === 'expired') {
+      $lic['status'] = 'active';
+    }
+  } elseif ($type === 'reset-device') {
+    unset($lic['boundDeviceId'], $lic['boundDeviceLabel']);
+  } elseif ($type === 'suspend') {
+    $lic['status'] = 'suspended';
+  } elseif ($type === 'revoke') {
+    $lic['status'] = 'revoked';
+  } elseif ($type === 'activate') {
+    $lic['status'] = 'active';
+    if (!empty($lic['expiresAt'])) {
+      $expTs = strtotime((string)$lic['expiresAt']);
+      if ($expTs !== false && $expTs <= time()) {
+        $lic['expiresAt'] = gmdate('c', time() + (max(1, (int)($lic['durationDays'] ?? 30)) * 86400));
+      }
+    }
+  }
+}
+
+$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 $route = isset($_GET['route']) ? (string)$_GET['route'] : '';
 if ($route === '' && isset($_SERVER['PATH_INFO'])) {
   $route = (string)$_SERVER['PATH_INFO'];
@@ -1372,6 +1535,10 @@ if ($route === '' && isset($_SERVER['PATH_INFO'])) {
 $route = '/' . ltrim($route, '/');
 
 $store = loadStore($storePath);
+
+if ($method === 'GET' && ($route === '/api/health' || $route === '/')) {
+  sendJson(200, ['ok' => true, 'panel' => 'newfixpanel']);
+}
 
 if ($method === 'GET' && $route === '/api/license/public-info') {
   $cfg = $store['integrationConfig'];
@@ -1383,6 +1550,158 @@ if ($method === 'GET' && $route === '/api/license/public-info') {
     'contactWhatsapp' => $cfg['contactWhatsapp'] ?? '',
     'contactTiktok' => $cfg['contactTiktok'] ?? '',
     'announcement' => $cfg['announcement'] ?? '',
+  ]);
+}
+
+if ($method === 'POST' && $route === '/api/license/activate') {
+  $body = getJsonBody();
+  $key = strtoupper(trim((string)($body['licenseKey'] ?? '')));
+  $deviceId = substr(trim((string)($body['deviceId'] ?? '')), 0, 128);
+  $deviceLabel = substr(trim((string)($body['deviceLabel'] ?? 'Perangkat Aktif')), 0, 80);
+
+  if ($key === '') {
+    sendJson(400, ['error' => 'Masukkan kode lisensi sewa Anda terlebih dahulu.']);
+  }
+  if (strlen($deviceId) < 8) {
+    sendJson(400, ['error' => 'Identitas perangkat tidak valid.']);
+  }
+
+  $foundIdx = -1;
+  foreach ($store['licenses'] as $idx => $lic) {
+    if (strtoupper((string)($lic['key'] ?? '')) === $key) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx === -1) {
+    sendJson(403, ['error' => 'Kode lisensi tidak ditemukan. Hubungi admin untuk menyewa lisensi resmi.']);
+  }
+
+  $lic = &$store['licenses'][$foundIdx];
+  refreshLicenseFields($lic);
+
+  if (($lic['status'] ?? '') === 'revoked') {
+    saveStore($storePath, $store);
+    sendJson(403, ['error' => 'Lisensi ini telah dicabut oleh admin.']);
+  }
+  if (($lic['status'] ?? '') === 'suspended') {
+    saveStore($storePath, $store);
+    sendJson(403, ['error' => 'Lisensi sedang ditangguhkan sementara oleh admin.']);
+  }
+  if (($lic['status'] ?? '') === 'expired') {
+    saveStore($storePath, $store);
+    sendJson(403, ['error' => 'Masa sewa lisensi telah berakhir. Silakan perpanjang melalui admin.']);
+  }
+
+  if (!empty($lic['boundDeviceId']) && $lic['boundDeviceId'] !== $deviceId) {
+    sendJson(403, ['error' => 'Lisensi ini sudah terkunci pada perangkat lain (' . ($lic['boundDeviceLabel'] ?? 'Perangkat Terdaftar') . '). Hubungi admin untuk Reset HP.']);
+  }
+
+  if (empty($lic['activatedAt'])) {
+    $lic['activatedAt'] = gmdate('c');
+    $days = max(1, (int)($lic['durationDays'] ?? 30));
+    $lic['expiresAt'] = gmdate('c', time() + ($days * 86400));
+  }
+  $lic['boundDeviceId'] = $deviceId;
+  $lic['boundDeviceLabel'] = $deviceLabel !== '' ? $deviceLabel : 'Perangkat Pengguna';
+  $lic['lastUsedAt'] = gmdate('c');
+  saveStore($storePath, $store);
+
+  $session = buildLicenseSessionPayload($lic);
+  $token = signToken([
+    'role' => 'license',
+    'licenseId' => (string)$lic['id'],
+    'key' => (string)$lic['key'],
+    'deviceId' => $deviceId,
+  ], 2592000, (string)$store['sessionSecret']);
+
+  sendJson(200, [
+    'token' => $token,
+    'license' => $session,
+  ]);
+}
+
+if (($method === 'GET' || $method === 'POST') && $route === '/api/license/me') {
+  $token = extractBearerOrCustomToken('X-License-Token');
+  if ($token === '') {
+    sendJson(401, ['error' => 'Token lisensi tidak ditemukan.']);
+  }
+  $payload = verifyToken($token, (string)$store['sessionSecret']);
+  if ($payload === null || ($payload['role'] ?? '') !== 'license') {
+    sendJson(401, ['error' => 'Sesi lisensi tidak valid atau kedaluwarsa.']);
+  }
+
+  $foundIdx = -1;
+  foreach ($store['licenses'] as $idx => $lic) {
+    if (($lic['id'] ?? '') === ($payload['licenseId'] ?? '')) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx === -1) {
+    sendJson(401, ['error' => 'Kunci lisensi telah dihapus oleh admin.']);
+  }
+
+  $lic = &$store['licenses'][$foundIdx];
+  if (refreshLicenseFields($lic)) {
+    saveStore($storePath, $store);
+  }
+  if (($lic['status'] ?? '') !== 'active') {
+    sendJson(401, ['error' => 'Status lisensi saat ini: ' . ($lic['status'] ?? 'nonaktif') . '.']);
+  }
+  if (empty($lic['boundDeviceId']) || $lic['boundDeviceId'] !== ($payload['deviceId'] ?? '')) {
+    sendJson(401, ['error' => 'Perangkat telah direset admin. Silakan masukkan ulang kode lisensi Anda.']);
+  }
+
+  sendJson(200, ['license' => buildLicenseSessionPayload($lic)]);
+}
+
+if ($method === 'POST' && $route === '/api/license/consume') {
+  $token = extractBearerOrCustomToken('X-License-Token');
+  if ($token === '') {
+    sendJson(401, ['error' => 'Token lisensi tidak ditemukan. Silakan masuk ulang.']);
+  }
+  $payload = verifyToken($token, (string)$store['sessionSecret']);
+  if ($payload === null || ($payload['role'] ?? '') !== 'license') {
+    sendJson(401, ['error' => 'Sesi lisensi berakhir. Silakan masukkan kode lisensi lagi.']);
+  }
+
+  $foundIdx = -1;
+  foreach ($store['licenses'] as $idx => $lic) {
+    if (($lic['id'] ?? '') === ($payload['licenseId'] ?? '')) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx === -1) {
+    sendJson(401, ['error' => 'Lisensi telah dihapus oleh admin.']);
+  }
+
+  $lic = &$store['licenses'][$foundIdx];
+  refreshLicenseFields($lic);
+
+  if (($lic['status'] ?? '') !== 'active') {
+    saveStore($storePath, $store);
+    sendJson(401, ['error' => 'Lisensi tidak aktif (' . ($lic['status'] ?? 'expired') . '). Hubungi admin.']);
+  }
+  if (empty($lic['boundDeviceId']) || $lic['boundDeviceId'] !== ($payload['deviceId'] ?? '')) {
+    sendJson(401, ['error' => 'Perangkat direset atau dipindahkan admin. Silakan aktifkan ulang kode lisensi.']);
+  }
+
+  $dailyLimit = (int)($lic['dailyLimit'] ?? 0);
+  $usedToday = (int)($lic['usageCountToday'] ?? 0);
+  if ($dailyLimit > 0 && $usedToday >= $dailyLimit) {
+    sendJson(403, ['error' => 'Kuota harian tercapai (' . $dailyLimit . ' video/hari). Tunggu besok atau hubungi admin.']);
+  }
+
+  $lic['usageCountToday'] = $usedToday + 1;
+  $lic['totalJobsRun'] = (int)($lic['totalJobsRun'] ?? 0) + 1;
+  $lic['lastUsedAt'] = gmdate('c');
+  saveStore($storePath, $store);
+
+  sendJson(200, [
+    'ok' => true,
+    'license' => buildLicenseSessionPayload($lic),
   ]);
 }
 
@@ -1419,6 +1738,22 @@ if ($method === 'POST' && $route === '/api/admin/login') {
   }
   $token = signToken(['role' => 'admin'], 43200, (string)$store['sessionSecret']);
   sendJson(200, ['token' => $token]);
+}
+
+if ($method === 'POST' && $route === '/api/admin/change-password') {
+  requireAdmin($store);
+  $body = getJsonBody();
+  $oldPass = trim((string)($body['oldPasscode'] ?? ''));
+  $newPass = trim((string)($body['newPasscode'] ?? ''));
+  if (!password_verify($oldPass, (string)$store['adminPassHash'])) {
+    sendJson(400, ['error' => 'Sandi admin lama salah.']);
+  }
+  if (strlen($newPass) < 6) {
+    sendJson(400, ['error' => 'Sandi admin baru minimal 6 karakter.']);
+  }
+  $store['adminPassHash'] = password_hash($newPass, PASSWORD_DEFAULT);
+  saveStore($storePath, $store);
+  sendJson(200, ['ok' => true]);
 }
 
 if ($method === 'GET' && $route === '/api/admin/overview') {
@@ -1503,11 +1838,13 @@ if ($method === 'POST' && $route === '/api/admin/licenses') {
   sendJson(201, ['licenses' => $created]);
 }
 
-if ($method === 'PATCH' && strpos($route, '/api/admin/licenses/') === 0) {
+if ($method === 'POST' && $route === '/api/admin/licenses/action') {
   requireAdmin($store);
-  $id = urldecode(substr($route, strlen('/api/admin/licenses/')));
   $body = getJsonBody();
+  $id = trim((string)($body['id'] ?? ''));
   $type = (string)($body['type'] ?? '');
+  $daysInput = (int)($body['extraDays'] ?? ($body['durationDays'] ?? 30));
+
   $foundIdx = -1;
   foreach ($store['licenses'] as $idx => $lic) {
     if (($lic['id'] ?? '') === $id) {
@@ -1520,28 +1857,48 @@ if ($method === 'PATCH' && strpos($route, '/api/admin/licenses/') === 0) {
   }
   $lic = &$store['licenses'][$foundIdx];
   refreshLicenseFields($lic);
+  applyLicenseMutation($lic, $type, $daysInput);
+  unset($lic);
 
-  if ($type === 'extend') {
-    $extra = max(1, min(3650, (int)($body['extraDays'] ?? 30)));
-    $baseTs = time();
-    if (!empty($lic['expiresAt'])) {
-      $parsed = strtotime((string)$lic['expiresAt']);
-      if ($parsed !== false && $parsed > $baseTs) {
-        $baseTs = $parsed;
-      }
-    }
-    $lic['expiresAt'] = gmdate('c', $baseTs + ($extra * 86400));
-    $lic['durationDays'] = (int)($lic['durationDays'] ?? 30) + $extra;
-    if (($lic['status'] ?? '') === 'expired') $lic['status'] = 'active';
-  } elseif ($type === 'reset-device') {
-    unset($lic['boundDeviceId'], $lic['boundDeviceLabel']);
-  } elseif ($type === 'suspend') {
-    $lic['status'] = 'suspended';
-  } elseif ($type === 'revoke') {
-    $lic['status'] = 'revoked';
-  } elseif ($type === 'activate') {
-    $lic['status'] = 'active';
+  saveStore($storePath, $store);
+  sendJson(200, ['license' => $store['licenses'][$foundIdx]]);
+}
+
+if ($method === 'POST' && $route === '/api/admin/licenses/delete') {
+  requireAdmin($store);
+  $body = getJsonBody();
+  $id = trim((string)($body['id'] ?? ''));
+  $before = count($store['licenses']);
+  $store['licenses'] = array_values(array_filter($store['licenses'], function ($lic) use ($id) {
+    return ($lic['id'] ?? '') !== $id;
+  }));
+  if (count($store['licenses']) === $before) {
+    sendJson(404, ['error' => 'Lisensi tidak ditemukan.']);
   }
+  saveStore($storePath, $store);
+  sendJson(200, ['deleted' => true]);
+}
+
+if ($method === 'PATCH' && strpos($route, '/api/admin/licenses/') === 0) {
+  requireAdmin($store);
+  $id = urldecode(substr($route, strlen('/api/admin/licenses/')));
+  $body = getJsonBody();
+  $type = (string)($body['type'] ?? '');
+  $daysInput = (int)($body['extraDays'] ?? ($body['durationDays'] ?? 30));
+
+  $foundIdx = -1;
+  foreach ($store['licenses'] as $idx => $lic) {
+    if (($lic['id'] ?? '') === $id) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx === -1) {
+    sendJson(404, ['error' => 'Lisensi tidak ditemukan.']);
+  }
+  $lic = &$store['licenses'][$foundIdx];
+  refreshLicenseFields($lic);
+  applyLicenseMutation($lic, $type, $daysInput);
   unset($lic);
 
   saveStore($storePath, $store);
@@ -1651,23 +2008,9 @@ if ($method === 'POST' && $route === '/api/integration/licenses/verify') {
   $lic['lastUsedAt'] = gmdate('c');
   saveStore($storePath, $store);
 
-  $expiresAt = (string)$lic['expiresAt'];
-  $daysRemaining = max(0, (int)ceil((strtotime($expiresAt) - time()) / 86400));
-
   sendJson(200, [
     'valid' => true,
-    'session' => [
-      'id' => $lic['id'],
-      'key' => $lic['key'],
-      'customerName' => $lic['customerName'],
-      'plan' => $lic['plan'],
-      'durationDays' => (int)$lic['durationDays'],
-      'expiresAt' => $expiresAt,
-      'daysRemaining' => $daysRemaining,
-      'dailyLimit' => (int)$lic['dailyLimit'],
-      'usageCountToday' => (int)($lic['usageCountToday'] ?? 0),
-      'boundDeviceLabel' => $deviceLabel,
-    ],
+    'session' => buildLicenseSessionPayload($lic),
   ]);
 }
 
@@ -1701,8 +2044,13 @@ sendJson(404, ['error' => 'Endpoint tidak ditemukan.']);
   const htaccess = `Options -Indexes
 DirectoryIndex index.html
 
+<IfModule mod_setenvif.c>
+  SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
+</IfModule>
+
 <IfModule mod_rewrite.c>
 RewriteEngine On
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 RewriteRule ^data(/.*)?$ - [F,L]
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
@@ -1710,20 +2058,21 @@ RewriteRule ^api/(.*)$ api.php?route=/api/$1 [QSA,L]
 </IfModule>
 `;
 
-  const readme = `PANDUAN UPLOAD PANEL ADMIN KE LIMOPANCER.COM/REELS/ (TANPA SETTING APAPUN)
-===========================================================================
-1. Upload file ZIP ini ke folder public_html/reels/ di hosting Anda.
+  const readme = `PANDUAN UPLOAD newfixpanel.zip KE LIMOPANCER.COM/REELS/ (TANPA SETTING APAPUN)
+=============================================================================
+1. Upload file newfixpanel.zip ini ke folder public_html/reels/ di hosting Anda.
 2. Klik Extract / Ekstrak agar file berikut berada sejajar di /reels/:
    - index.html
    - style.css
    - app.js
    - api.php
    - .htaccess
-3. Selesai! Tidak perlu setting database, Node.js, atau konfigurasi hosting apapun.
-4. Langsung buka https://limopancer.com/reels/ di browser Anda:
+3. Selesai! Tidak perlu setting database MySQL, Node.js, atau konfigurasi apapun.
+4. Buka https://limopancer.com/reels/ di browser Anda:
    - Pertama kali: buat Sandi Admin baru (min. 6 karakter).
-   - Selanjutnya: cukup masukkan Sandi Admin dan login untuk membuat key,
-     reset perangkat (1 User 1 Key), mengatur WA Admin, TikTok Admin, dan Pengumuman ke User.
+   - Selanjutnya: masukkan Sandi Admin untuk membuat key, mengubah batas waktu key (+30h / Atur Hari),
+     Reset HP (1 User 1 Key), bekukan/aktifkan, hapus key, serta setting WA Admin, TikTok, & Pengumuman User.
+5. Aplikasi Android (newfixapk.apk) otomatis terhubung ke https://limopancer.com/reels/api.php.
 `;
 
   return { html, css, js, php, htaccess, readme };
@@ -1732,9 +2081,13 @@ RewriteRule ^api/(.*)$ api.php?route=/api/$1 [QSA,L]
 export async function streamExportZipPackage(
   target: ExportPackageTarget,
   res: Response,
-  apkServerUrl?: string
+  options: ExportPackageOptions = {}
 ): Promise<void> {
   const rootDir = process.cwd();
+  const licensePanelUrl = (
+    options.licensePanelUrl || 'https://limopancer.com/reels/api.php'
+  ).trim();
+  const videoServerUrl = (options.videoServerUrl || '').trim();
 
   if (target === 'hosting' || target === 'github-apk') {
     await ensureProductionDistBuilt();
@@ -1742,8 +2095,8 @@ export async function streamExportZipPackage(
 
   const filenameMap: Record<ExportPackageTarget, string> = {
     hosting: 'ReelsCutter-Hosting-FullStack.zip',
-    'github-apk': 'ReelsCutter-New-APK-GitHub.zip',
-    portal: 'AdminPanel-Limopancer-Reels-HTML-CSS.zip',
+    'github-apk': 'newfixapk-github.zip',
+    portal: 'newfixpanel.zip',
   };
 
   res.setHeader('Content-Type', 'application/zip');
@@ -1764,12 +2117,11 @@ export async function streamExportZipPackage(
     archive.append(adminPortal.js, { name: 'app.js' });
     archive.append(adminPortal.php, { name: 'api.php' });
     archive.append(adminPortal.htaccess, { name: '.htaccess' });
-    archive.append(adminPortal.readme, { name: 'README-ADMIN-REELS.txt' });
+    archive.append(adminPortal.readme, { name: 'README-NEWFIXPANEL.txt' });
     await archive.finalize();
     return;
   }
 
-  // Common files for hosting & github-apk
   const rootFiles = [
     'package.json',
     'tsconfig.json',
@@ -1784,25 +2136,18 @@ export async function streamExportZipPackage(
     }
   }
 
+  // NEVER inject server.url into capacitor.config.json so APK always loads bundled dist/ (prevents 404 Page Not Found)
   const capPath = path.resolve(rootDir, 'capacitor.config.json');
   if (fs.existsSync(capPath)) {
-    if (target === 'github-apk' && apkServerUrl) {
-      try {
-        const capCfg = JSON.parse(fs.readFileSync(capPath, 'utf-8')) as Record<string, unknown>;
-        capCfg.server = {
-          url: apkServerUrl,
-          cleartext: true,
-        };
-        archive.append(JSON.stringify(capCfg, null, 2) + '\n', { name: 'capacitor.config.json' });
-      } catch {
-        archive.file(capPath, { name: 'capacitor.config.json' });
-      }
-    } else {
+    try {
+      const capCfg = JSON.parse(fs.readFileSync(capPath, 'utf-8')) as Record<string, unknown>;
+      delete capCfg.server;
+      archive.append(JSON.stringify(capCfg, null, 2) + '\n', { name: 'capacitor.config.json' });
+    } catch {
       archive.file(capPath, { name: 'capacitor.config.json' });
     }
   }
 
-  // Include compiled dist/ (HTML + compiled Tailwind CSS + JS + PWA service worker)
   addDirectoryFiltered(archive, path.resolve(rootDir, 'dist'), 'dist');
   addDirectoryFiltered(archive, path.resolve(rootDir, 'public'), 'public');
   addDirectoryFiltered(archive, path.resolve(rootDir, 'server'), 'server');
@@ -1827,45 +2172,58 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
 5. Jalankan aplikasi:
    npm start
    (Server berjalan di port 3000; arahkan Nginx/Apache/cPanel Proxy ke http://127.0.0.1:3000)
-   Catatan: Panel Admin dapat diakses terpisah melalui URL /admin atau upload paket AdminPanel ke limopancer.com/reels/.
+   Catatan: Panel Admin terpisah tersedia di newfixpanel.zip untuk limopancer.com/reels/.
 `;
     archive.append(hostingReadme, { name: 'README-HOSTING.txt' });
   } else {
-    // github-apk includes full src/ (including src/index.css) + .github/workflows/build-apk.yml
     addDirectoryFiltered(archive, path.resolve(rootDir, 'src'), 'src');
-    if (apkServerUrl) {
-      archive.append(`VITE_API_BASE_URL=${apkServerUrl}\n`, { name: '.env.production' });
-      const wfPath = path.resolve(rootDir, '.github', 'workflows', 'build-apk.yml');
-      if (fs.existsSync(wfPath)) {
-        const wfRaw = fs.readFileSync(wfPath, 'utf-8');
-        const patchedWf = wfRaw.replace(/default:\s*''/, `default: '${apkServerUrl.replace(/'/g, '')}'`);
-        archive.append(patchedWf, { name: '.github/workflows/build-apk.yml' });
+    const envLines = [`VITE_LICENSE_API_URL=${licensePanelUrl}`];
+    if (videoServerUrl) {
+      envLines.push(`VITE_API_BASE_URL=${videoServerUrl}`);
+    }
+    archive.append(envLines.join('\n') + '\n', { name: '.env.production' });
+
+    const wfPath = path.resolve(rootDir, '.github', 'workflows', 'build-apk.yml');
+    if (fs.existsSync(wfPath)) {
+      let wfRaw = fs.readFileSync(wfPath, 'utf-8');
+      wfRaw = wfRaw.replace(
+        "default: 'https://limopancer.com/reels/api.php'",
+        `default: '${licensePanelUrl.replace(/'/g, '')}'`
+      );
+      if (videoServerUrl) {
+        wfRaw = wfRaw.replace(
+          "        default: ''",
+          `        default: '${videoServerUrl.replace(/'/g, '')}'`
+        );
       }
+      archive.append(wfRaw, { name: '.github/workflows/build-apk.yml' });
     } else {
       addDirectoryFiltered(archive, path.resolve(rootDir, '.github'), '.github');
     }
+
     if (fs.existsSync(path.resolve(rootDir, '.gitignore'))) {
       archive.file(path.resolve(rootDir, '.gitignore'), { name: '.gitignore' });
     }
-    const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI REELSCUTTER-NEW-APK
-====================================================================
-Paket ini sudah dilengkapi source code terbaru, Tailwind CSS (src/index.css + dist/assets/*.css),
-konfigurasi Capacitor (capacitor.config.json), dan GitHub Actions (.github/workflows/build-apk.yml).
-${apkServerUrl ? `\nURL Server Backend sudah tertanam otomatis: ${apkServerUrl}\n` : ''}
-LANGKAH MENJADI NEW APK:
+
+    const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI NEWFIXAPK.APK
+==============================================================
+Paket newfixapk-github.zip sudah dilengkapi source code terbaru, Tailwind CSS,
+konfigurasi Capacitor lokal (tanpa server.url agar tidak 404 Page Not Found),
+dan koneksi langsung ke Panel Admin Lisensi:
+  ${licensePanelUrl}
+${videoServerUrl ? `Server Video Node.js Tambahan: ${videoServerUrl}\n` : ''}
+LANGKAH MENJADI NEWFIXAPK.APK:
 1. Buat repository baru di GitHub.com (atau timpa/update repository lama Anda).
-2. Ekstrak file ZIP ini, lalu upload semua isinya ke repository GitHub.
+2. Ekstrak newfixapk-github.zip, lalu upload semua isinya ke repository GitHub.
    CATATAN PENTING JIKA FOLDER ".github" TIDAK BISA DI-UPLOAD LEWAT WEB GITHUB:
    - Upload semua file/folder lain selain ".github" terlebih dahulu, lalu Commit.
-   - Setelah itu di halaman repository GitHub klik "Add file" -> "Create new file".
-   - Di kotak nama file, ketik persis: .github/workflows/build-apk.yml
-   - Buka file build-apk.yml dari hasil ekstrak ZIP dengan Notepad, salin semua isinya,
-     tempel ke GitHub, lalu klik "Commit changes".
-3. Masuk ke tab "Actions" di repository GitHub Anda (bukan tab Pull requests).
-   - Workflow "Build ReelsCutter New APK" akan berjalan otomatis saat push,
-     atau klik "Run workflow" lalu pastikan "server_url" terisi URL hosting backend Anda.
-4. Tunggu ±3-5 menit hingga selesai (centang hijau), lalu unduh artifact "ReelsCutter-New-APK".
-5. Ekstrak ZIP artifact tersebut untuk mendapatkan file ReelsCutter-New-APK.apk siap pasang di Android.
+   - Di halaman repository GitHub klik "Add file" -> "Create new file".
+   - Ketik nama file persis: .github/workflows/build-apk.yml
+   - Salin semua isi file .github/workflows/build-apk.yml dari folder ekstrak, tempel, lalu Commit.
+3. Masuk ke tab "Actions" -> workflow "Build ReelsCutter newfixapk" berjalan otomatis.
+4. Tunggu ±3-5 menit hingga centang hijau, lalu unduh artifact bernama:
+   newfixapk
+5. Ekstrak ZIP artifact tersebut untuk mendapatkan file newfixapk.apk siap install di Android.
 `;
     archive.append(apkReadme, { name: 'README-GITHUB-APK.txt' });
   }

@@ -41,6 +41,13 @@ import {
 import LicenseGate from './components/LicenseGate';
 import AdminPanel from './components/AdminPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import {
+  apiUrl,
+  hasVideoBackendServer,
+  licenseUrl,
+  parseJsonSafe,
+} from './utils/apiBase';
+import { runBrowserLocalVideoJob } from './utils/browserVideoProcessor';
 
 function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds));
@@ -103,11 +110,72 @@ export default function App() {
   const [partTitleOverlayText, setPartTitleOverlayText] = useState('');
 
   // Auth & SPA view state (tokens kept strictly in React memory)
+  const detectAdminRoute = useCallback((): boolean => {
+    if (typeof window === 'undefined') return false;
+    const { pathname, hash, search } = window.location;
+    if (/^\/(admin|reels)(\/|$)/i.test(pathname)) return true;
+    if (/^#\/?(admin|reels|export)(\/|$)/i.test(hash)) return true;
+    const params = new URLSearchParams(search);
+    return params.get('admin') === '1' || params.get('panel') === 'admin';
+  }, []);
+
   const [viewMode, setViewMode] = useState<'studio' | 'admin'>(() =>
-    typeof window !== 'undefined' && /^\/(admin|reels)(\/|$)/i.test(window.location.pathname)
+    typeof window !== 'undefined' &&
+    (/^\/(admin|reels)(\/|$)/i.test(window.location.pathname) ||
+      /^#\/?(admin|reels|export)(\/|$)/i.test(window.location.hash) ||
+      new URLSearchParams(window.location.search).get('admin') === '1' ||
+      new URLSearchParams(window.location.search).get('panel') === 'admin')
       ? 'admin'
       : 'studio'
   );
+  const [adminInitialTab, setAdminInitialTab] = useState<'licenses' | 'integration' | 'export'>(() => {
+    if (typeof window === 'undefined') return 'licenses';
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') === 'export' || /^#\/?export/i.test(window.location.hash)) {
+      return 'export';
+    }
+    return 'licenses';
+  });
+
+  useEffect(() => {
+    const syncFromLocation = () => {
+      if (detectAdminRoute()) {
+        setViewMode('admin');
+        if (/^#\/?export/i.test(window.location.hash) || new URLSearchParams(window.location.search).get('tab') === 'export') {
+          setAdminInitialTab('export');
+        }
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.altKey || e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setViewMode((prev) => (prev === 'admin' ? 'studio' : 'admin'));
+      }
+    };
+    window.addEventListener('hashchange', syncFromLocation);
+    window.addEventListener('popstate', syncFromLocation);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('hashchange', syncFromLocation);
+      window.removeEventListener('popstate', syncFromLocation);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [detectAdminRoute]);
+
+  const brandTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+  const handleBrandSecretTap = () => {
+    const now = Date.now();
+    if (now - brandTapRef.current.lastAt > 1500) {
+      brandTapRef.current.count = 0;
+    }
+    brandTapRef.current.lastAt = now;
+    brandTapRef.current.count += 1;
+    if (brandTapRef.current.count >= 5) {
+      brandTapRef.current.count = 0;
+      setViewMode((prev) => (prev === 'admin' ? 'studio' : 'admin'));
+    }
+  };
+
   const [licenseToken, setLicenseToken] = useState<string | null>(null);
   const [licenseSession, setLicenseSession] = useState<ActiveLicenseSession | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -125,9 +193,9 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const resp = await fetch('/api/license/public-info');
+        const resp = await fetch(licenseUrl('/api/license/public-info'));
         if (resp.ok) {
-          const data = (await resp.json()) as Partial<PublicLicenseInfo>;
+          const data = await parseJsonSafe<Partial<PublicLicenseInfo>>(resp);
           setPublicInfo((prev) => ({ ...prev, ...data }));
         }
       } catch {
@@ -220,6 +288,16 @@ export default function App() {
   const handleDownloadSegment = useCallback(
     async (seg: VideoSegment, filename: string, keyMarker: string) => {
       setDownloadError(null);
+      if (seg.streamUrl.startsWith('blob:') || seg.streamUrl.startsWith('data:')) {
+        const anchor = document.createElement('a');
+        anchor.href = seg.downloadUrl || seg.streamUrl;
+        anchor.download = filename.includes('.') ? filename : `${filename}.mp4`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        return;
+      }
+
       setDownloadProgress({
         key: keyMarker,
         label: `Menyiapkan ${filename}...`,
@@ -237,7 +315,7 @@ export default function App() {
               ? Math.min(totalSize - 1, offset + CHUNK_SIZE - 1)
               : offset + CHUNK_SIZE - 1;
 
-          const resp = await fetch(seg.streamUrl, {
+          const resp = await fetch(apiUrl(seg.streamUrl), {
             headers: {
               Range: `bytes=${offset}-${endByte}`,
               ...(activeStudioBearer ? { Authorization: `Bearer ${activeStudioBearer}` } : {}),
@@ -367,30 +445,47 @@ export default function App() {
   const refreshLicenseSession = useCallback(async () => {
     if (!licenseToken) return;
     try {
-      const resp = await fetch('/api/license/me', {
-        headers: { Authorization: `Bearer ${licenseToken}` },
+      const resp = await fetch(licenseUrl('/api/license/me'), {
+        headers: {
+          Authorization: `Bearer ${licenseToken}`,
+          'X-License-Token': licenseToken,
+        },
       });
-      if (resp.status === 401) {
+      if (resp.status === 401 || resp.status === 403) {
         setLicenseToken(null);
         setLicenseSession(null);
         return;
       }
       if (resp.ok) {
-        const data = (await resp.json()) as { license: ActiveLicenseSession };
-        setLicenseSession(data.license);
+        const data = await parseJsonSafe<{ license?: ActiveLicenseSession }>(resp);
+        if (data.license) {
+          setLicenseSession(data.license);
+        }
       }
     } catch {
-      // ignore
+      // ignore transient network check
     }
   }, [licenseToken]);
+
+  useEffect(() => {
+    if (!licenseToken) return;
+    void refreshLicenseSession();
+    const timer = window.setInterval(() => {
+      void refreshLicenseSession();
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [licenseToken, refreshLicenseSession]);
 
   const fetchJobs = useCallback(async () => {
     if (!activeStudioBearer) {
       setJobs([]);
       return;
     }
+    if (!hasVideoBackendServer()) {
+      return;
+    }
     try {
-      const resp = await fetch('/api/jobs', {
+      const resp = await fetch(apiUrl('/api/jobs'), {
         headers: { Authorization: `Bearer ${activeStudioBearer}` },
       });
       if (resp.status === 401) {
@@ -413,14 +508,15 @@ export default function App() {
   }, [activeStudioBearer, licenseToken]);
 
   useEffect(() => {
-    if (activeStudioBearer) {
+    if (activeStudioBearer && hasVideoBackendServer()) {
       void fetchJobs();
     }
   }, [activeStudioBearer, fetchJobs]);
 
-  // Poll active job while processing
+  // Poll active job while processing on Node.js backend
   useEffect(() => {
-    if (!activeJob || !activeStudioBearer) return;
+    if (!activeJob || !activeStudioBearer || !hasVideoBackendServer()) return;
+    if (activeJob.id.startsWith('local-')) return;
     const isRunning =
       activeJob.status === 'queued' ||
       activeJob.status === 'downloading' ||
@@ -430,7 +526,7 @@ export default function App() {
 
     const timer = window.setInterval(async () => {
       try {
-        const resp = await fetch(`/api/jobs/${activeJob.id}`, {
+        const resp = await fetch(apiUrl(`/api/jobs/${activeJob.id}`), {
           headers: { Authorization: `Bearer ${activeStudioBearer}` },
         });
         if (!resp.ok) return;
@@ -459,9 +555,15 @@ export default function App() {
       setProbeError('Tempelkan tautan Facebook Reels atau Video terlebih dahulu.');
       return;
     }
+    if (!hasVideoBackendServer()) {
+      setProbeError(
+        'Pemeriksaan tautan Facebook membutuhkan Server Node.js terpisah. Gunakan tab Upload Lokal atau Simulasi Demo untuk memproses langsung di perangkat.'
+      );
+      return;
+    }
     setProbingFb(true);
     try {
-      const resp = await fetch('/api/probe-facebook', {
+      const resp = await fetch(apiUrl('/api/probe-facebook'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -505,6 +607,79 @@ export default function App() {
 
     setSubmitting(true);
     try {
+      if (!hasVideoBackendServer()) {
+        if (sourceType === 'facebook') {
+          setSubmitError(
+            'Unduh link Facebook membutuhkan URL Server Node.js terpisah. Silakan pilih tab Upload Lokal (video dari HP) atau Simulasi Demo.'
+          );
+          return;
+        }
+
+        if (licenseToken) {
+          const consumeResp = await fetch(licenseUrl('/api/license/consume'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${licenseToken}`,
+              'X-License-Token': licenseToken,
+            },
+          });
+          const consumeData = await parseJsonSafe<{
+            license?: ActiveLicenseSession;
+            error?: string;
+          }>(consumeResp);
+          if (consumeResp.status === 401) {
+            setLicenseToken(null);
+            setLicenseSession(null);
+            setSubmitError(consumeData.error || 'Sesi lisensi berakhir.');
+            return;
+          }
+          if (!consumeResp.ok) {
+            setSubmitError(consumeData.error || 'Gagal memverifikasi kuota lisensi.');
+            return;
+          }
+          if (consumeData.license) {
+            setLicenseSession(consumeData.license);
+          }
+        }
+
+        const localConfig = {
+          sourceType,
+          autoCut,
+          cutIntervalMinutes: cutIntervalSeconds / 60,
+          cutIntervalSeconds,
+          muteBacksound,
+          vocalMode,
+          watermarkEnabled,
+          watermarkText,
+          watermarkPosition,
+          watermarkOpacity,
+          hasCustomLogo: Boolean(watermarkLogoFile),
+          partTitleOverlayEnabled,
+          partTitleOverlayText: partTitleOverlayText.trim() || undefined,
+        };
+
+        const finishedJob = await runBrowserLocalVideoJob({
+          sourceType,
+          videoFile,
+          watermarkLogoFile,
+          config: localConfig,
+          onJobUpdate: (updatedJob) => {
+            setActiveJobId(updatedJob.id);
+            setJobs((prev) => {
+              const exists = prev.some((j) => j.id === updatedJob.id);
+              return exists
+                ? prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+                : [updatedJob, ...prev];
+            });
+          },
+        });
+        if (finishedJob.segments.length > 0) {
+          setSelectedSegmentIndex(finishedJob.segments[0].index);
+        }
+        return;
+      }
+
       const formData = new FormData();
       formData.append('sourceType', sourceType);
       if (sourceType === 'facebook') {
@@ -531,7 +706,7 @@ export default function App() {
         formData.append('watermarkLogo', watermarkLogoFile);
       }
 
-      const resp = await fetch('/api/jobs', {
+      const resp = await fetch(apiUrl('/api/jobs'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${activeStudioBearer}` },
         body: formData,
@@ -546,8 +721,12 @@ export default function App() {
       setActiveJobId(data.job.id);
       setSelectedSegmentIndex(null);
       void refreshLicenseSession();
-    } catch {
-      setSubmitError('Koneksi ke server terputus saat mengirim pekerjaan.');
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Koneksi ke server terputus saat mengirim pekerjaan.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -555,8 +734,16 @@ export default function App() {
 
   const handleDeleteJob = async (jobId: string) => {
     if (!activeStudioBearer) return;
+    if (!hasVideoBackendServer() || jobId.startsWith('local-')) {
+      setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      if (activeJobId === jobId) {
+        setActiveJobId(null);
+        setSelectedSegmentIndex(null);
+      }
+      return;
+    }
     try {
-      await fetch(`/api/jobs/${jobId}`, {
+      await fetch(apiUrl(`/api/jobs/${jobId}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${activeStudioBearer}` },
       });
@@ -606,7 +793,10 @@ export default function App() {
       {/* Top Bar Contract: clean user-only navigation when in studio mode */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-[1320px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+          <span
+            onClick={handleBrandSecretTap}
+            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 select-none"
+          >
             ReelsCutter
           </span>
 
@@ -672,6 +862,7 @@ export default function App() {
         <main className="flex-1">
           <AdminPanel
             adminToken={adminToken}
+            initialTab={adminInitialTab}
             onAdminAuthenticated={(token) => setAdminToken(token)}
             onAdminLogout={() => {
               setAdminToken(null);
@@ -1428,7 +1619,7 @@ export default function App() {
                   ) : (
                     <video
                       key={`${activeJob?.id || 'job'}:${activeSegment.index}`}
-                      src={activeSegment.streamUrl}
+                      src={apiUrl(activeSegment.streamUrl)}
                       controls
                       playsInline
                       preload="metadata"

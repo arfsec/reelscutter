@@ -5,9 +5,5 @@
   "bundledWebRuntime": false,
   "android": {
     "allowMixedContent": true
-  },
-  "server": {
-    "url": "https://ais-pre-w6uz7k5cr5dikp75dusrds-728879460721.asia-east1.run.app",
-    "cleartext": true
   }
 }

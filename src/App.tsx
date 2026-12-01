@@ -1,0 +1,2122 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileAudio,
+  Film,
+  FolderArchive,
+  Link2,
+  Loader2,
+  Play,
+  RotateCcw,
+  Scissors,
+  ShieldCheck,
+  Tag,
+  Trash2,
+  Type,
+  Upload,
+  VolumeX,
+  AlertCircle,
+} from 'lucide-react';
+import {
+  ActiveLicenseSession,
+  PublicLicenseInfo,
+  SourceType,
+  VideoJob,
+  VideoSegment,
+  VocalMode,
+  WatermarkPosition,
+} from './types';
+import {
+  buildSegmentSeoTitle,
+  DEFAULT_SEO_HASHTAGS,
+  extractCleanBaseTitle,
+  GeneratedSeoOutput,
+  SeoStyle,
+} from './utils/seoTitle';
+import LicenseGate from './components/LicenseGate';
+import AdminPanel from './components/AdminPanel';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+
+function formatDuration(seconds: number): string {
+  const safe = Math.max(0, Math.round(seconds));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const CUT_PRESETS = [
+  { label: '15 Menit', seconds: 900 },
+  { label: '5 Menit', seconds: 300 },
+  { label: '1 Menit', seconds: 60 },
+  { label: '15 Detik', seconds: 15 },
+];
+
+const WATERMARK_POSITIONS: Array<{ id: WatermarkPosition; label: string }> = [
+  { id: 'top-left', label: 'Kiri Atas' },
+  { id: 'top-right', label: 'Kanan Atas' },
+  { id: 'center', label: 'Tengah' },
+  { id: 'bottom-left', label: 'Kiri Bawah' },
+  { id: 'bottom-right', label: 'Kanan Bawah' },
+];
+
+export default function App() {
+  // Source configuration
+  const [sourceType, setSourceType] = useState<SourceType>('facebook');
+  const [facebookUrl, setFacebookUrl] = useState('');
+  const [probingFb, setProbingFb] = useState(false);
+  const [fbPreview, setFbPreview] = useState<{ title: string; thumbnailUrl?: string } | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Pipeline options
+  const [autoCut, setAutoCut] = useState(true);
+  const [cutIntervalSeconds, setCutIntervalSeconds] = useState(900); // Default 15 menit
+  const [muteBacksound, setMuteBacksound] = useState(true);
+  const [vocalMode, setVocalMode] = useState<VocalMode>('standard');
+
+  const [watermarkEnabled, setWatermarkEnabled] = useState(true);
+  const [watermarkText, setWatermarkText] = useState('limopancer.com · Hak Cipta');
+  const [watermarkPosition, setWatermarkPosition] = useState<WatermarkPosition>('bottom-right');
+  const [watermarkOpacity, setWatermarkOpacity] = useState(0.75);
+  const [watermarkLogoFile, setWatermarkLogoFile] = useState<File | null>(null);
+  const [watermarkLogoPreviewUrl, setWatermarkLogoPreviewUrl] = useState<string | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [partTitleOverlayEnabled, setPartTitleOverlayEnabled] = useState(true);
+  const [partTitleOverlayText, setPartTitleOverlayText] = useState('');
+
+  // Auth & SPA view state (tokens kept strictly in React memory)
+  const [viewMode, setViewMode] = useState<'studio' | 'admin'>(() =>
+    typeof window !== 'undefined' && window.location.pathname.includes('/admin')
+      ? 'admin'
+      : 'studio'
+  );
+  const [adminInitialTab, setAdminInitialTab] = useState<'licenses' | 'integration' | 'export'>(
+    'licenses'
+  );
+  const openAdminTab = useCallback((tab: 'licenses' | 'integration' | 'export') => {
+    setAdminInitialTab(tab);
+    setViewMode('admin');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+  const [licenseToken, setLicenseToken] = useState<string | null>(null);
+  const [licenseSession, setLicenseSession] = useState<ActiveLicenseSession | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [publicInfo, setPublicInfo] = useState<PublicLicenseInfo>({
+    brand: 'ReelsCutter',
+    poweredBy: 'limopancer.com',
+    mode: 'local',
+    portalUrl: 'https://limopancer.com/reels/',
+    contactWhatsapp:
+      'https://wa.me/6281234567890?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter',
+    contactTiktok: 'https://www.tiktok.com/@limopancer',
+  });
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const resp = await fetch('/api/license/public-info');
+        if (resp.ok) {
+          const data = (await resp.json()) as Partial<PublicLicenseInfo>;
+          setPublicInfo((prev) => ({ ...prev, ...data }));
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  }, []);
+
+  const activeStudioBearer = licenseToken || adminToken;
+
+  // Active job & history state
+  const [jobs, setJobs] = useState<VideoJob[]>([]);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [selectedSegmentIndex, setSelectedSegmentIndex] = useState<number | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Auto-SEO & FB Reels upload helper state
+  const [seoBaseTitles, setSeoBaseTitles] = useState<Record<string, string>>({});
+  const [seoStyle, setSeoStyle] = useState<SeoStyle>('story');
+  const [seoHashtags, setSeoHashtags] = useState<string>(DEFAULT_SEO_HASHTAGS);
+  const [copiedSegmentKey, setCopiedSegmentKey] = useState<string | null>(null);
+  const [videoPlaybackError, setVideoPlaybackError] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<{
+    key: string;
+    label: string;
+    pct: number;
+  } | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [uploadGuide, setUploadGuide] = useState<{
+    partIndex: number;
+    seoTitle: string;
+    fullText: string;
+    filename: string;
+    seg: VideoSegment;
+  } | null>(null);
+
+  const activeJob = useMemo(
+    () => jobs.find((j) => j.id === activeJobId) || null,
+    [jobs, activeJobId]
+  );
+
+  const activeBaseSeoTitle = useMemo(() => {
+    if (!activeJob) return 'Video Reels Pilihan';
+    const custom = seoBaseTitles[activeJob.id];
+    if (custom !== undefined) return custom;
+    return extractCleanBaseTitle(activeJob.metadata?.title);
+  }, [activeJob, seoBaseTitles]);
+
+  const activeSegment: VideoSegment | null = useMemo(() => {
+    if (!activeJob || !activeJob.segments.length) return null;
+    if (selectedSegmentIndex !== null) {
+      return activeJob.segments.find((s) => s.index === selectedSegmentIndex) || activeJob.segments[0];
+    }
+    return activeJob.segments[0];
+  }, [activeJob, selectedSegmentIndex]);
+
+  const activeSegmentSeo: GeneratedSeoOutput | null = useMemo(() => {
+    if (!activeJob || !activeSegment) return null;
+    return buildSegmentSeoTitle({
+      baseTitle: activeBaseSeoTitle,
+      partIndex: activeSegment.index,
+      totalParts: activeJob.segments.length,
+      style: seoStyle,
+      hashtags: seoHashtags,
+    });
+  }, [activeJob, activeSegment, activeBaseSeoTitle, seoStyle, seoHashtags]);
+
+  const copyTextToClipboard = useCallback(async (text: string, segmentKey?: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    if (segmentKey) {
+      setCopiedSegmentKey(segmentKey);
+      window.setTimeout(() => {
+        setCopiedSegmentKey((curr) => (curr === segmentKey ? null : curr));
+      }, 2200);
+    }
+  }, []);
+
+  const handleDownloadSegment = useCallback(
+    async (seg: VideoSegment, filename: string, keyMarker: string) => {
+      setDownloadError(null);
+      setDownloadProgress({
+        key: keyMarker,
+        label: `Menyiapkan ${filename}...`,
+        pct: 1,
+      });
+      try {
+        const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks to bypass proxy 32MB limit
+        const chunks: BlobPart[] = [];
+        let offset = 0;
+        let totalSize = seg.sizeBytes || 0;
+
+        while (true) {
+          const endByte =
+            totalSize > 0
+              ? Math.min(totalSize - 1, offset + CHUNK_SIZE - 1)
+              : offset + CHUNK_SIZE - 1;
+
+          const resp = await fetch(seg.streamUrl, {
+            headers: {
+              Range: `bytes=${offset}-${endByte}`,
+              ...(activeStudioBearer ? { Authorization: `Bearer ${activeStudioBearer}` } : {}),
+            },
+          });
+
+          if (resp.status !== 206 && resp.status !== 200) {
+            let errMsg = `Gagal mengunduh segmen (HTTP ${resp.status}).`;
+            try {
+              const errJson = (await resp.json()) as { error?: string };
+              if (errJson?.error) errMsg = errJson.error;
+            } catch {
+              // ignore non-json
+            }
+            throw new Error(errMsg);
+          }
+
+          const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('video/')) {
+            throw new Error('Respons server bukan file video MP4 yang valid.');
+          }
+
+          if (resp.status === 206) {
+            const contentRange = resp.headers.get('content-range') || '';
+            const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+            if (match) {
+              totalSize = Number(match[3]);
+            }
+          } else {
+            const len = Number(resp.headers.get('content-length') || 0);
+            if (len > 0) totalSize = len;
+          }
+
+          const buf = await resp.arrayBuffer();
+          if (buf.byteLength === 0) break;
+
+          chunks.push(buf);
+          offset += buf.byteLength;
+
+          const pct =
+            totalSize > 0 ? Math.min(99, Math.round((offset / totalSize) * 100)) : 50;
+          setDownloadProgress({
+            key: keyMarker,
+            label: `Mengunduh Part ${String(seg.index).padStart(2, '0')} (${pct}% · ${(
+              offset /
+              (1024 * 1024)
+            ).toFixed(1)} MB)...`,
+            pct,
+          });
+
+          if (resp.status === 200 || (totalSize > 0 && offset >= totalSize)) {
+            break;
+          }
+        }
+
+        const totalReceived = chunks.reduce(
+          (acc, item) => acc + (item instanceof ArrayBuffer ? item.byteLength : 0),
+          0
+        );
+        if (totalReceived === 0 || (totalSize > 0 && totalReceived < totalSize)) {
+          throw new Error('File unduhan tidak lengkap. Silakan coba ulangi.');
+        }
+
+        const mp4Blob = new Blob(chunks, { type: 'video/mp4' });
+        const blobUrl = URL.createObjectURL(mp4Blob);
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = filename.endsWith('.mp4') ? filename : `${filename}.mp4`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      } catch (err) {
+        setDownloadError(
+          err instanceof Error ? err.message : 'Gagal mengunduh file MP4 secara utuh.'
+        );
+      } finally {
+        setDownloadProgress((curr) => (curr?.key === keyMarker ? null : curr));
+      }
+    },
+    [activeStudioBearer]
+  );
+
+  const handleDownloadAllSequentially = useCallback(
+    async (job: VideoJob) => {
+      for (const seg of job.segments) {
+        const seo = buildSegmentSeoTitle({
+          baseTitle: seoBaseTitles[job.id] ?? extractCleanBaseTitle(job.metadata?.title),
+          partIndex: seg.index,
+          totalParts: job.segments.length,
+          style: seoStyle,
+          hashtags: seoHashtags,
+        });
+        await handleDownloadSegment(seg, seo.filename, `${job.id}:all`);
+      }
+    },
+    [handleDownloadSegment, seoBaseTitles, seoStyle, seoHashtags]
+  );
+
+  const handleUploadToFbReels = useCallback(
+    (seg: VideoSegment, seo: GeneratedSeoOutput) => {
+      if (!activeJob) return;
+      const key = `${activeJob.id}:${seg.index}`;
+      void copyTextToClipboard(seo.fullText, key);
+      setUploadGuide({
+        partIndex: seg.index,
+        seoTitle: seo.title,
+        fullText: seo.fullText,
+        filename: seo.filename,
+        seg,
+      });
+    },
+    [activeJob, copyTextToClipboard]
+  );
+
+  // Clean up object URL for logo preview
+  useEffect(() => {
+    if (!watermarkLogoFile) {
+      setWatermarkLogoPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(watermarkLogoFile);
+    setWatermarkLogoPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [watermarkLogoFile]);
+
+  const refreshLicenseSession = useCallback(async () => {
+    if (!licenseToken) return;
+    try {
+      const resp = await fetch('/api/license/me', {
+        headers: { Authorization: `Bearer ${licenseToken}` },
+      });
+      if (resp.status === 401) {
+        setLicenseToken(null);
+        setLicenseSession(null);
+        return;
+      }
+      if (resp.ok) {
+        const data = (await resp.json()) as { license: ActiveLicenseSession };
+        setLicenseSession(data.license);
+      }
+    } catch {
+      // ignore
+    }
+  }, [licenseToken]);
+
+  const fetchJobs = useCallback(async () => {
+    if (!activeStudioBearer) {
+      setJobs([]);
+      return;
+    }
+    try {
+      const resp = await fetch('/api/jobs', {
+        headers: { Authorization: `Bearer ${activeStudioBearer}` },
+      });
+      if (resp.status === 401) {
+        if (licenseToken) {
+          setLicenseToken(null);
+          setLicenseSession(null);
+        }
+        return;
+      }
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { jobs: VideoJob[] };
+      setJobs(data.jobs);
+      if (data.jobs.length > 0) {
+        setActiveJobId((curr) => curr ?? data.jobs[0].id);
+        setSelectedSegmentIndex((curr) => curr ?? data.jobs[0].segments[0]?.index ?? null);
+      }
+    } catch {
+      // silent retry on next poll
+    }
+  }, [activeStudioBearer, licenseToken]);
+
+  useEffect(() => {
+    if (activeStudioBearer) {
+      void fetchJobs();
+    }
+  }, [activeStudioBearer, fetchJobs]);
+
+  // Poll active job while processing
+  useEffect(() => {
+    if (!activeJob || !activeStudioBearer) return;
+    const isRunning =
+      activeJob.status === 'queued' ||
+      activeJob.status === 'downloading' ||
+      activeJob.status === 'analyzing' ||
+      activeJob.status === 'processing';
+    if (!isRunning) return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const resp = await fetch(`/api/jobs/${activeJob.id}`, {
+          headers: { Authorization: `Bearer ${activeStudioBearer}` },
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as { job: VideoJob };
+        setJobs((prev) => {
+          const exists = prev.some((item) => item.id === data.job.id);
+          if (!exists) return [data.job, ...prev];
+          return prev.map((item) => (item.id === data.job.id ? data.job : item));
+        });
+        if (data.job.status === 'completed' && data.job.segments.length > 0) {
+          setSelectedSegmentIndex((curr) => curr ?? data.job.segments[0].index);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 900);
+
+    return () => window.clearInterval(timer);
+  }, [activeJob, activeStudioBearer]);
+
+  const handleProbeFacebook = async () => {
+    if (!activeStudioBearer) return;
+    setProbeError(null);
+    setFbPreview(null);
+    if (!facebookUrl.trim()) {
+      setProbeError('Tempelkan tautan Facebook Reels atau Video terlebih dahulu.');
+      return;
+    }
+    setProbingFb(true);
+    try {
+      const resp = await fetch('/api/probe-facebook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeStudioBearer}`,
+        },
+        body: JSON.stringify({ url: facebookUrl.trim() }),
+      });
+      const data = (await resp.json()) as {
+        title?: string;
+        thumbnailUrl?: string;
+        error?: string;
+      };
+      if (!resp.ok) {
+        setProbeError(data.error || 'Tautan Facebook tidak dapat dibaca.');
+        return;
+      }
+      setFbPreview({
+        title: data.title || 'Video Facebook Reels',
+        thumbnailUrl: data.thumbnailUrl,
+      });
+    } catch {
+      setProbeError('Gagal menghubungi server untuk memeriksa tautan.');
+    } finally {
+      setProbingFb(false);
+    }
+  };
+
+  const handleStartJob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStudioBearer) return;
+    setSubmitError(null);
+
+    if (sourceType === 'facebook' && !facebookUrl.trim()) {
+      setSubmitError('Masukkan tautan video Reels Facebook terlebih dahulu.');
+      return;
+    }
+    if (sourceType === 'upload' && !videoFile) {
+      setSubmitError('Pilih file video MP4/MOV/WebM dari perangkat Anda.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const formData = new FormData();
+      formData.append('sourceType', sourceType);
+      if (sourceType === 'facebook') {
+        formData.append('facebookUrl', facebookUrl.trim());
+      }
+      if (sourceType === 'upload' && videoFile) {
+        formData.append('videoFile', videoFile);
+      }
+
+      formData.append('autoCut', String(autoCut));
+      formData.append('cutIntervalSeconds', String(cutIntervalSeconds));
+      formData.append('cutIntervalMinutes', String(cutIntervalSeconds / 60));
+      formData.append('muteBacksound', String(muteBacksound));
+      formData.append('vocalMode', vocalMode);
+      formData.append('watermarkEnabled', String(watermarkEnabled));
+      formData.append('watermarkText', watermarkText);
+      formData.append('watermarkPosition', watermarkPosition);
+      formData.append('watermarkOpacity', String(watermarkOpacity));
+      formData.append('partTitleOverlayEnabled', String(partTitleOverlayEnabled));
+      if (partTitleOverlayText.trim()) {
+        formData.append('partTitleOverlayText', partTitleOverlayText.trim());
+      }
+      if (watermarkEnabled && watermarkLogoFile) {
+        formData.append('watermarkLogo', watermarkLogoFile);
+      }
+
+      const resp = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeStudioBearer}` },
+        body: formData,
+      });
+      const data = (await resp.json()) as { job?: VideoJob; error?: string };
+      if (!resp.ok || !data.job) {
+        setSubmitError(data.error || 'Gagal memulai pemrosesan video.');
+        return;
+      }
+
+      setJobs((prev) => [data.job!, ...prev]);
+      setActiveJobId(data.job.id);
+      setSelectedSegmentIndex(null);
+      void refreshLicenseSession();
+    } catch {
+      setSubmitError('Koneksi ke server terputus saat mengirim pekerjaan.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    if (!activeStudioBearer) return;
+    try {
+      await fetch(`/api/jobs/${jobId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${activeStudioBearer}` },
+      });
+      setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      if (activeJobId === jobId) {
+        setActiveJobId(null);
+        setSelectedSegmentIndex(null);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleResetStudio = () => {
+    setActiveJobId(null);
+    setSelectedSegmentIndex(null);
+    setSubmitError(null);
+    setProbeError(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const previewPositionClass = useMemo(() => {
+    switch (watermarkPosition) {
+      case 'top-left':
+        return 'top-4 left-4 items-start text-left';
+      case 'top-right':
+        return 'top-4 right-4 items-end text-right';
+      case 'bottom-left':
+        return 'bottom-4 left-4 items-start text-left';
+      case 'center':
+        return 'inset-0 items-center justify-center text-center';
+      case 'bottom-right':
+      default:
+        return 'bottom-4 right-4 items-end text-right';
+    }
+  }, [watermarkPosition]);
+
+  const isJobRunning =
+    activeJob &&
+    (activeJob.status === 'queued' ||
+      activeJob.status === 'downloading' ||
+      activeJob.status === 'analyzing' ||
+      activeJob.status === 'processing');
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* Top Bar Contract: strictly 3 zones separated by gap-8 */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+        <div className="max-w-[1320px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <button
+            type="button"
+            onClick={() => setViewMode('studio')}
+            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            ReelsCutter
+          </button>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('studio');
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className={`hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'studio' ? 'text-slate-900 font-semibold' : ''
+              }`}
+            >
+              Studio Video
+            </button>
+            {viewMode === 'studio' && activeStudioBearer && (
+              <>
+                <a
+                  href="#segmen"
+                  className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Daftar Segmen
+                </a>
+                <a
+                  href="#riwayat"
+                  className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Riwayat Video
+                </a>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => openAdminTab('licenses')}
+              className={`hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'admin' && adminInitialTab !== 'export'
+                  ? 'text-blue-600 font-semibold'
+                  : ''
+              }`}
+            >
+              Panel Admin
+            </button>
+            <button
+              type="button"
+              onClick={() => openAdminTab('export')}
+              className={`inline-flex items-center gap-1.5 hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'admin' && adminInitialTab === 'export'
+                  ? 'text-blue-600 font-semibold'
+                  : ''
+              }`}
+            >
+              <FolderArchive className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>Unduh ZIP</span>
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            {viewMode === 'admin' ? (
+              <button
+                type="button"
+                onClick={() => setViewMode('studio')}
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Kembali ke Studio
+              </button>
+            ) : activeStudioBearer ? (
+              <button
+                type="button"
+                onClick={handleResetStudio}
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Proses Video Baru
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openAdminTab('export')}
+                  className="md:hidden px-3 py-2 text-xs font-semibold text-slate-900 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <FolderArchive className="w-3.5 h-3.5 text-blue-600" />
+                  <span>ZIP</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAdminTab('licenses')}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Panel Admin
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {viewMode === 'admin' ? (
+        <main className="flex-1">
+          <AdminPanel
+            adminToken={adminToken}
+            initialTab={adminInitialTab}
+            onAdminAuthenticated={(token) => setAdminToken(token)}
+            onAdminLogout={() => {
+              setAdminToken(null);
+              if (!licenseToken) {
+                setJobs([]);
+                setActiveJobId(null);
+              }
+            }}
+            onOpenStudioAsAdmin={() => setViewMode('studio')}
+          />
+        </main>
+      ) : !activeStudioBearer ? (
+        <main className="flex-1">
+          <LicenseGate
+            onActivated={(token, session) => {
+              setLicenseToken(token);
+              setLicenseSession(session);
+              setViewMode('studio');
+            }}
+            onOpenAdmin={() => openAdminTab('licenses')}
+            onOpenExportZip={() => openAdminTab('export')}
+          />
+        </main>
+      ) : (
+      <main id="studio" className="flex-1 max-w-[1320px] w-full mx-auto px-6 py-8">
+        {/* Page Heading */}
+        <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-xs font-medium text-slate-500 mb-1.5">
+              ReelsCutter · Powered by{' '}
+              <a
+                href="https://limopancer.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-blue-600 hover:underline font-semibold"
+              >
+                limopancer.com
+              </a>
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 max-w-2xl [text-wrap:balance]">
+              Unduh &amp; Potong Video Reels Facebook
+            </h1>
+            <p className="mt-2 text-sm sm:text-base text-slate-600 max-w-2xl">
+              Potong video otomatis per 15 menit, bisukan backsound agar percakapan jernih, sematkan
+              judul &amp; penanda part di video, serta watermark hak cipta.
+            </p>
+          </div>
+
+          <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center gap-3 tabular-nums">
+            {licenseSession ? (
+              <>
+                <span>
+                  Lisensi: <strong className="font-mono text-slate-900">{licenseSession.key}</strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>Sisa {licenseSession.daysRemaining} hari</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Kuota {licenseSession.usageCountToday}/
+                  {licenseSession.dailyLimit === 0 ? '∞' : licenseSession.dailyLimit}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLicenseToken(null);
+                    setLicenseSession(null);
+                    setJobs([]);
+                    setActiveJobId(null);
+                  }}
+                  className="text-red-600 hover:underline font-medium cursor-pointer"
+                >
+                  Keluar Lisensi
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="font-semibold text-blue-700">Mode Admin Aktif</span>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('admin')}
+                  className="text-slate-900 hover:underline font-medium cursor-pointer"
+                >
+                  Kelola Lisensi
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* 2-Column Workbench */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* LEFT COLUMN: Pipeline Input & Controls */}
+          <form
+            onSubmit={handleStartJob}
+            className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden"
+          >
+            {/* Source Tabs */}
+            <div className="p-6">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Sumber Video
+                </h2>
+                <span className="text-xs text-slate-500">MP4 · H.264 Universal</span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg mb-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSourceType('facebook');
+                    setSubmitError(null);
+                  }}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    sourceType === 'facebook'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Link FB</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSourceType('upload');
+                    setSubmitError(null);
+                  }}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    sourceType === 'upload'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5 shrink-0" />
+                  <span>Upload Lokal</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSourceType('demo');
+                    setSubmitError(null);
+                  }}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    sourceType === 'demo'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Film className="w-3.5 h-3.5 shrink-0" />
+                  <span>Simulasi Demo</span>
+                </button>
+              </div>
+
+              {sourceType === 'facebook' && (
+                <div className="space-y-3">
+                  <label htmlFor="fb-url-input" className="block text-xs font-medium text-slate-700">
+                    Tautan Reels / Video Facebook Publik
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="fb-url-input"
+                      type="url"
+                      value={facebookUrl}
+                      onChange={(e) => {
+                        setFacebookUrl(e.target.value);
+                        setProbeError(null);
+                      }}
+                      placeholder="https://www.facebook.com/reel/..."
+                      className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleProbeFacebook}
+                      disabled={probingFb}
+                      className="px-3.5 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200/70 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      {probingFb ? 'Memeriksa...' : 'Cek Link'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Mendukung tautan <span className="font-mono">facebook.com/reel</span>,{' '}
+                    <span className="font-mono">fb.watch</span>, dan{' '}
+                    <span className="font-mono">facebook.com/watch</span>.
+                  </p>
+
+                  {probeError && (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{probeError}</span>
+                    </div>
+                  )}
+
+                  {fbPreview && (
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-3">
+                      {fbPreview.thumbnailUrl ? (
+                        <img
+                          src={fbPreview.thumbnailUrl}
+                          alt={fbPreview.title}
+                          referrerPolicy="no-referrer"
+                          className="w-12 h-16 object-cover rounded border border-slate-200 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-12 h-16 bg-slate-200 rounded flex items-center justify-center shrink-0">
+                          <Film className="w-5 h-5 text-slate-500" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-900 truncate">
+                          {fbPreview.title}
+                        </p>
+                        <p className="text-xs text-emerald-700 mt-0.5">
+                          Stream video publik terdeteksi dan siap diproses.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {sourceType === 'upload' && (
+                <div className="space-y-3">
+                  <input
+                    ref={videoInputRef}
+                    type="file"
+                    accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null;
+                      setVideoFile(file);
+                      setSubmitError(null);
+                    }}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => videoInputRef.current?.click()}
+                    className="w-full py-6 px-4 border border-dashed border-slate-300 rounded-lg bg-slate-50 hover:bg-slate-100/80 transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
+                  >
+                    <Upload className="w-6 h-6 text-slate-500 mb-2" />
+                    <span className="text-sm font-medium text-slate-800">
+                      {videoFile ? videoFile.name : 'Pilih file video dari komputer'}
+                    </span>
+                    <span className="text-xs text-slate-500 mt-1 tabular-nums">
+                      {videoFile
+                        ? `${formatBytes(videoFile.size)} · Klik untuk mengganti file`
+                        : 'MP4, MOV, WebM, MKV hingga 550 MB (cocok untuk video panjang atau privat)'}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {sourceType === 'demo' && (
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed">
+                  Menghasilkan video simulasi vertikal (<span className="font-mono">720×1280</span>)
+                  berdurasi 36 detik dengan trek suara percakapan di kanal tengah dan musik
+                  backsound stereo, untuk langsung menguji fitur potong otomatis, mute backsound,
+                  dan watermark hak cipta.
+                </div>
+              )}
+            </div>
+
+            {/* 01. Auto Cut per 15 Menit */}
+            <div className="p-6 border-t border-slate-200">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Scissors className="w-4 h-4 text-blue-600 shrink-0" />
+                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                      01. Auto Cut per Durasi
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Pecah video panjang secara berurutan agar mudah diunggah ulang ke TikTok,
+                    Shorts, atau IG Reels.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoCut}
+                  aria-label="Aktifkan Auto Cut"
+                  onClick={() => setAutoCut((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                    autoCut ? 'bg-blue-600' : 'bg-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                      autoCut ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {autoCut && (
+                <div className="mt-4">
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {CUT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.seconds}
+                        type="button"
+                        onClick={() => setCutIntervalSeconds(preset.seconds)}
+                        className={`px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                          cutIntervalSeconds === preset.seconds
+                            ? 'bg-blue-50 border-blue-600 text-blue-700'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-2 tabular-nums">
+                    Interval aktif: <span className="font-medium text-slate-700">{cutIntervalSeconds >= 60 ? `${cutIntervalSeconds / 60} Menit` : `${cutIntervalSeconds} Detik`}</span> per bagian.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* 02. Auto Mute Backsound */}
+            <div className="p-6 border-t border-slate-200">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <VolumeX className="w-4 h-4 text-blue-600 shrink-0" />
+                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                      02. Auto Mute Backsound (Fokus Percakapan)
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Meredam musik latar stereo serta frekuensi bass/treble pengganggu agar vokal
+                    percakapan terdengar jelas.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={muteBacksound}
+                  aria-label="Aktifkan Auto Mute Backsound"
+                  onClick={() => setMuteBacksound((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                    muteBacksound ? 'bg-blue-600' : 'bg-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                      muteBacksound ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {muteBacksound && (
+                <div className="mt-4 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVocalMode('standard')}
+                    className={`p-2.5 text-left rounded-lg border transition-colors cursor-pointer ${
+                      vocalMode === 'standard'
+                        ? 'bg-blue-50 border-blue-600 text-blue-900'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Standar (Jernih)</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Redam musik samping + bandpass vokal 150Hz–4.2kHz
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVocalMode('strict')}
+                    className={`p-2.5 text-left rounded-lg border transition-colors cursor-pointer ${
+                      vocalMode === 'strict'
+                        ? 'bg-blue-50 border-blue-600 text-blue-900'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Ketat (Dialog Saja)</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Ekstrak kanal tengah mono + noise gate agresif
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 03. Auto Watermark Hak Cipta */}
+            <div className="p-6 border-t border-slate-200">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                      03. Auto Watermark Hak Cipta
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Sematkan identitas teks dan/atau logo PNG secara permanen di setiap potongan
+                    video.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={watermarkEnabled}
+                  aria-label="Aktifkan Auto Watermark"
+                  onClick={() => setWatermarkEnabled((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                    watermarkEnabled ? 'bg-blue-600' : 'bg-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                      watermarkEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {watermarkEnabled && (
+                <div className="mt-4 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="wm-text"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Teks Watermark
+                    </label>
+                    <input
+                      id="wm-text"
+                      type="text"
+                      maxLength={80}
+                      value={watermarkText}
+                      onChange={(e) => setWatermarkText(e.target.value)}
+                      placeholder="@NamaAkunAnda · Hak Cipta"
+                      className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                    />
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Logo PNG Tambahan (Opsional)
+                    </span>
+                    <input
+                      ref={logoInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => setWatermarkLogoFile(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => logoInputRef.current?.click()}
+                        className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200/70 transition-colors cursor-pointer"
+                      >
+                        {watermarkLogoFile ? watermarkLogoFile.name : 'Pilih File Logo PNG'}
+                      </button>
+                      {watermarkLogoFile && (
+                        <button
+                          type="button"
+                          onClick={() => setWatermarkLogoFile(null)}
+                          className="px-2.5 py-2 text-xs text-red-600 hover:text-red-700 cursor-pointer"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Posisi Watermark
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {WATERMARK_POSITIONS.map((pos) => (
+                        <button
+                          key={pos.id}
+                          type="button"
+                          onClick={() => setWatermarkPosition(pos.id)}
+                          className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                            watermarkPosition === pos.id
+                              ? 'bg-blue-50 border-blue-600 text-blue-700'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {pos.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <label htmlFor="wm-opacity" className="font-medium text-slate-700">
+                        Opasitas Watermark
+                      </label>
+                      <span className="font-mono tabular-nums text-slate-600">
+                        {Math.round(watermarkOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      id="wm-opacity"
+                      type="range"
+                      min={0.3}
+                      max={0.95}
+                      step={0.05}
+                      value={watermarkOpacity}
+                      onChange={(e) => setWatermarkOpacity(Number(e.target.value))}
+                      className="w-full accent-blue-600 cursor-pointer"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 04. Auto Judul & Penanda Part di Video */}
+            <div className="p-6 border-t border-slate-200">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Type className="w-4 h-4 text-blue-600 shrink-0" />
+                    <h3 className="font-display text-sm font-semibold text-slate-900">
+                      04. Auto Judul &amp; Penanda Part di Video
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Tampilkan label <span className="font-mono font-semibold">PART 01</span> dan
+                    judul cerita di atas layar video agar penonton tidak lupa urutannya.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={partTitleOverlayEnabled}
+                  aria-label="Aktifkan Auto Judul & Penanda Part di Video"
+                  onClick={() => setPartTitleOverlayEnabled((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                    partTitleOverlayEnabled ? 'bg-blue-600' : 'bg-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                      partTitleOverlayEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {partTitleOverlayEnabled && (
+                <div className="mt-4">
+                  <label
+                    htmlFor="part-overlay-title"
+                    className="block text-xs font-medium text-slate-700 mb-1.5"
+                  >
+                    Teks Judul di Layar Video (Otomatis dari judul FB jika kosong)
+                  </label>
+                  <input
+                    id="part-overlay-title"
+                    type="text"
+                    maxLength={60}
+                    value={partTitleOverlayText}
+                    onChange={(e) => setPartTitleOverlayText(e.target.value)}
+                    placeholder={
+                      fbPreview?.title
+                        ? extractCleanBaseTitle(fbPreview.title)
+                        : 'Contoh: Wanita Pembasmi Preman'
+                    }
+                    className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Submit Bar */}
+            <div className="p-6 border-t border-slate-200 bg-slate-50/70">
+              {submitError && (
+                <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{submitError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting || Boolean(isJobRunning)}
+                className="w-full py-3 px-5 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+              >
+                {submitting || isJobRunning ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Sedang Memproses Video...</span>
+                  </>
+                ) : (
+                  <>
+                    <Scissors className="w-4 h-4" />
+                    <span>
+                      {sourceType === 'facebook'
+                        ? 'Unduh & Proses Video Reels'
+                        : sourceType === 'demo'
+                          ? 'Jalankan Simulasi Demo'
+                          : 'Proses & Potong Video'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+
+          {/* RIGHT COLUMN: Studio Monitor & Segments Table */}
+          <div className="lg:col-span-7 space-y-6">
+            {/* Monitor Viewport */}
+            <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-white">
+              <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h2 className="font-display text-sm font-semibold text-slate-100 truncate">
+                    {activeJob?.metadata?.title || 'Monitor Pratinjau & Output Video'}
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5 truncate tabular-nums">
+                    {activeJob
+                      ? [
+                          activeJob.metadata?.duration
+                            ? `Durasi ${formatDuration(activeJob.metadata.duration)}`
+                            : null,
+                          activeJob.config.autoCut
+                            ? `Potong per ${
+                                activeJob.config.cutIntervalSeconds >= 60
+                                  ? `${activeJob.config.cutIntervalSeconds / 60} menit`
+                                  : `${activeJob.config.cutIntervalSeconds} detik`
+                              }`
+                            : 'Tanpa potong',
+                          activeJob.config.muteBacksound ? 'Backsound dimute' : 'Audio asli',
+                          activeJob.config.watermarkEnabled ? 'Watermark aktif' : 'Tanpa watermark',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
+                      : [
+                          autoCut
+                            ? `Auto Cut ${cutIntervalSeconds >= 60 ? `${cutIntervalSeconds / 60} menit` : `${cutIntervalSeconds} detik`}`
+                            : 'Tanpa potong',
+                          muteBacksound ? 'Isolasi Percakapan' : 'Audio asli',
+                          watermarkEnabled ? 'Watermark Hak Cipta' : 'Tanpa watermark',
+                        ].join(' · ')}
+                  </p>
+                </div>
+
+                {activeSegment && activeSegmentSeo && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={Boolean(downloadProgress)}
+                      onClick={() =>
+                        void handleDownloadSegment(
+                          activeSegment,
+                          activeSegmentSeo.filename,
+                          `monitor:${activeSegment.index}`
+                        )
+                      }
+                      className="px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-100 border border-slate-700 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      {downloadProgress ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {downloadProgress
+                          ? `${downloadProgress.pct}%`
+                          : `Unduh Part ${String(activeSegment.index).padStart(2, '0')}`}
+                      </span>
+                    </button>
+                    <a
+                      href="https://www.facebook.com/reels/create/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => handleUploadToFbReels(activeSegment, activeSegmentSeo)}
+                      className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Upload FB Reels</span>
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              {/* Incremental live progress bar while multi-part job is still processing */}
+              {isJobRunning && activeJob && (
+                <div className="px-5 py-3 bg-blue-950/70 border-b border-blue-900/70 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Loader2 className="w-4 h-4 text-blue-400 animate-spin shrink-0" />
+                    <span className="text-xs font-medium text-blue-100 truncate">
+                      {activeJob.stepLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <div className="w-28 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-400 transition-[width] duration-300"
+                        style={{ width: `${Math.max(4, activeJob.progress)}%` }}
+                      />
+                    </div>
+                    <span className="text-xs font-mono tabular-nums text-blue-200">
+                      {activeJob.progress}%
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Monitor Body */}
+              <div className="relative bg-slate-950 aspect-video flex items-center justify-center">
+                {activeSegment ? (
+                  videoPlaybackError ? (
+                    <div className="w-full max-w-md px-6 py-8 text-center">
+                      <AlertCircle className="w-8 h-8 text-amber-400 mx-auto mb-3" />
+                      <p className="text-sm font-semibold text-white">
+                        Pratinjau Video Gagal Dimuat
+                      </p>
+                      <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
+                        {videoPlaybackError}
+                      </p>
+                      <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVideoPlaybackError(null);
+                            void fetchJobs();
+                          }}
+                          className="px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg cursor-pointer"
+                        >
+                          Muat Ulang Player
+                        </button>
+                        {activeSegmentSeo && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleDownloadSegment(
+                                activeSegment,
+                                activeSegmentSeo.filename,
+                                `errdl:${activeSegment.index}`
+                              )
+                            }
+                            className="px-3.5 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 rounded-lg cursor-pointer"
+                          >
+                            Unduh MP4 Langsung
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <video
+                      key={`${activeJob?.id || 'job'}:${activeSegment.index}`}
+                      src={activeSegment.streamUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      onLoadedData={() => setVideoPlaybackError(null)}
+                      onError={() =>
+                        setVideoPlaybackError(
+                          'Browser tidak dapat memutar stream sementara (sesi URL mungkin kedaluwarsa atau koneksi terputus). Klik "Muat Ulang Player" atau gunakan tombol Unduh MP4.'
+                        )
+                      }
+                      className="w-full h-full max-h-[440px] object-contain bg-black"
+                    />
+                  )
+                ) : isJobRunning && activeJob ? (
+                  <div className="w-full max-w-md px-6 py-10 text-center">
+                    <Loader2 className="w-8 h-8 text-blue-400 animate-spin mx-auto mb-4" />
+                    <p className="text-sm font-semibold text-white">{activeJob.stepLabel}</p>
+                    <div className="mt-4 w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-500 transition-[width] duration-300"
+                        style={{ width: `${Math.max(4, activeJob.progress)}%` }}
+                      />
+                    </div>
+                    <p className="mt-2.5 text-xs font-mono tabular-nums text-slate-400">
+                      Progres Pemrosesan: {activeJob.progress}%
+                    </p>
+                  </div>
+                ) : activeJob?.status === 'error' ? (
+                  <div className="w-full max-w-lg px-6 py-10 text-center">
+                    <AlertCircle className="w-9 h-9 text-red-400 mx-auto mb-3" />
+                    <h3 className="text-sm font-semibold text-white">
+                      Pemrosesan Video Tidak Dapat Dilanjutkan
+                    </h3>
+                    <p className="mt-2 text-xs text-slate-300 leading-relaxed">
+                      {activeJob.errorMessage}
+                    </p>
+                    <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSourceType('upload');
+                          setActiveJobId(null);
+                        }}
+                        className="px-4 py-2 text-xs font-semibold bg-white text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer transition-colors"
+                      >
+                        Beralih ke Upload File Lokal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSourceType('demo');
+                          setActiveJobId(null);
+                        }}
+                        className="px-4 py-2 text-xs font-semibold bg-slate-800 text-slate-200 border border-slate-700 rounded-lg hover:bg-slate-700 cursor-pointer transition-colors"
+                      >
+                        Coba Simulasi Demo
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  /* Live Watermark & Part Title Preview Frame */
+                  <div className="relative w-full h-full flex items-center justify-center p-6 overflow-hidden">
+                    {partTitleOverlayEnabled && (
+                      <div className="absolute top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-none max-w-[85%]">
+                        <span className="px-2.5 py-0.5 rounded bg-blue-600 text-white text-[11px] font-bold tracking-wide">
+                          PART 01
+                        </span>
+                        <span className="px-2.5 py-1 rounded bg-black/70 text-white text-xs font-semibold truncate max-w-full">
+                          {partTitleOverlayText.trim() ||
+                            (fbPreview?.title
+                              ? extractCleanBaseTitle(fbPreview.title)
+                              : 'Wanita Pembasmi Preman')}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="text-center max-w-sm mt-10">
+                      <div className="w-12 h-12 rounded-xl bg-slate-800/90 border border-slate-700 flex items-center justify-center mx-auto mb-3">
+                        <FileAudio className="w-5 h-5 text-blue-400" />
+                      </div>
+                      <p className="text-sm font-medium text-slate-200">
+                        Pratinjau Penanda Part &amp; Watermark Video
+                      </p>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Penanda Part otomatis dan watermark hak cipta akan disematkan di setiap
+                        potongan video hasil render.
+                      </p>
+                    </div>
+
+                    {watermarkEnabled && (watermarkText.trim() || watermarkLogoPreviewUrl) && (
+                      <div
+                        className={`absolute flex flex-col gap-1.5 pointer-events-none ${previewPositionClass}`}
+                        style={{ opacity: watermarkOpacity }}
+                      >
+                        {watermarkLogoPreviewUrl && (
+                          <img
+                            src={watermarkLogoPreviewUrl}
+                            alt="Pratinjau logo watermark"
+                            className="h-9 w-auto object-contain"
+                          />
+                        )}
+                        {watermarkText.trim() && (
+                          <span className="px-2.5 py-1 rounded bg-black/65 text-white text-xs font-semibold tracking-tight">
+                            {watermarkText}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {activeSegment && (
+                <div className="px-5 py-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between text-xs text-slate-300 tabular-nums">
+                  <span>
+                    Memutar <strong className="text-white">Part {String(activeSegment.index).padStart(2, '0')}</strong>
+                    {' · '}
+                    {formatDuration(activeSegment.startTime)} – {formatDuration(activeSegment.endTime)}
+                  </span>
+                  <span>{formatBytes(activeSegment.sizeBytes)}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Segments Table + Auto-SEO Title Engine */}
+            <section
+              id="segmen"
+              className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+            >
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    Daftar Segmen Video &amp; Auto Judul SEO
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                    {activeJob && activeJob.segments.length > 0
+                      ? `${activeJob.segments.length} bagian dihasilkan · Format MP4 (H.264 + AAC)`
+                      : 'Potongan video otomatis per interval beserta judul SEO akan muncul di sini.'}
+                  </p>
+                </div>
+
+                {activeJob?.status === 'completed' && activeJob.segments.length > 0 && (
+                  activeJob.segments.reduce((acc, s) => acc + s.sizeBytes, 0) > 24 * 1024 * 1024 ? (
+                    <button
+                      type="button"
+                      disabled={Boolean(downloadProgress)}
+                      onClick={() => void handleDownloadAllSequentially(activeJob)}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      <FolderArchive className="w-4 h-4" />
+                      <span>Unduh Semua ({activeJob.segments.length} MP4 Utuh)</span>
+                    </button>
+                  ) : activeJob.zipDownloadUrl ? (
+                    <a
+                      href={activeJob.zipDownloadUrl}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <FolderArchive className="w-4 h-4" />
+                      <span>Unduh Semua (.ZIP)</span>
+                    </a>
+                  ) : null
+                )}
+              </div>
+
+              {(downloadProgress || downloadError) && (
+                <div
+                  className={`px-6 py-3 border-b text-xs flex flex-wrap items-center justify-between gap-3 ${
+                    downloadError
+                      ? 'bg-red-50 border-red-200 text-red-800'
+                      : 'bg-blue-50 border-blue-200 text-blue-950'
+                  }`}
+                >
+                  {downloadError ? (
+                    <>
+                      <span className="font-medium">{downloadError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setDownloadError(null)}
+                        className="underline cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                    </>
+                  ) : downloadProgress ? (
+                    <>
+                      <div className="flex items-center gap-2 font-medium">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                        <span>{downloadProgress.label}</span>
+                      </div>
+                      <span className="font-mono tabular-nums">{downloadProgress.pct}%</span>
+                    </>
+                  ) : null}
+                </div>
+              )}
+
+              {/* Auto-SEO Configuration Bar */}
+              {activeJob && activeJob.segments.length > 0 && (
+                <div className="px-6 py-4 bg-slate-50/70 border-b border-slate-200 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Tag className="w-4 h-4 text-blue-600 shrink-0" />
+                      <span className="text-xs font-semibold text-slate-900">
+                        Pengaturan Auto Judul SEO per Part
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                      {(
+                        [
+                          { id: 'story', label: 'Alur Cerita' },
+                          { id: 'viral', label: 'Hook Viral' },
+                          { id: 'clean', label: 'Simpel' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSeoStyle(opt.id)}
+                          className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                            seoStyle === opt.id
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label
+                          htmlFor="seo-base-title"
+                          className="text-[11px] font-medium text-slate-600"
+                        >
+                          Judul Dasar SEO (otomatis membentuk Part 01, Part 02...)
+                        </label>
+                        {seoBaseTitles[activeJob.id] !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSeoBaseTitles((prev) => {
+                                const next = { ...prev };
+                                delete next[activeJob.id];
+                                return next;
+                              })
+                            }
+                            className="text-[11px] text-blue-600 hover:underline cursor-pointer"
+                          >
+                            Reset otomatis
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="seo-base-title"
+                        type="text"
+                        value={activeBaseSeoTitle}
+                        onChange={(e) =>
+                          setSeoBaseTitles((prev) => ({
+                            ...prev,
+                            [activeJob.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Contoh: Wanita Pembasmi Preman"
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="seo-hashtags"
+                        className="block text-[11px] font-medium text-slate-600 mb-1"
+                      >
+                        Hashtag SEO Otomatis
+                      </label>
+                      <input
+                        id="seo-hashtags"
+                        type="text"
+                        value={seoHashtags}
+                        onChange={(e) => setSeoHashtags(e.target.value)}
+                        placeholder="#reels #alurcerita #fyp #viral"
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Inline Upload Guide Banner when user clicks "Upload FB Reels" */}
+              {uploadGuide && (
+                <div className="px-6 py-4 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-blue-950">
+                      Judul SEO Part {String(uploadGuide.partIndex).padStart(2, '0')} disalin &amp; FB
+                      Reels dibuka
+                    </p>
+                    <p className="text-xs text-blue-900 mt-1 break-words">
+                      Pilih file <span className="font-mono font-semibold">{uploadGuide.filename}</span>{' '}
+                      secara manual dari Galeri/Download Anda di halaman Facebook Reels, lalu tempel
+                      (Paste) judul:{' '}
+                      <span className="font-medium">&ldquo;{uploadGuide.seoTitle}&rdquo;</span>
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={Boolean(downloadProgress)}
+                      onClick={() =>
+                        void handleDownloadSegment(
+                          uploadGuide.seg,
+                          uploadGuide.filename,
+                          `guide:${uploadGuide.partIndex}`
+                        )
+                      }
+                      className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-300 rounded-lg hover:bg-blue-100/70 whitespace-nowrap cursor-pointer"
+                    >
+                      Unduh Video Ini
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyTextToClipboard(uploadGuide.fullText)}
+                      className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-300 rounded-lg hover:bg-blue-100/70 whitespace-nowrap cursor-pointer"
+                    >
+                      Salin Ulang Judul
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUploadGuide(null)}
+                      className="px-2 py-1.5 text-xs text-blue-700 hover:text-blue-950 cursor-pointer"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {activeJob && activeJob.segments.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                        <th className="py-2.5 px-6">Bagian &amp; Judul Auto-SEO</th>
+                        <th className="py-2.5 px-4">Waktu</th>
+                        <th className="py-2.5 px-4 text-right">Ukuran</th>
+                        <th className="py-2.5 px-6 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 text-sm">
+                      {activeJob.segments.map((seg) => {
+                        const isPlaying = activeSegment?.index === seg.index;
+                        const seo = buildSegmentSeoTitle({
+                          baseTitle: activeBaseSeoTitle,
+                          partIndex: seg.index,
+                          totalParts: activeJob.segments.length,
+                          style: seoStyle,
+                          hashtags: seoHashtags,
+                        });
+                        const segKey = `${activeJob.id}:${seg.index}`;
+                        const isCopied = copiedSegmentKey === segKey;
+
+                        return (
+                          <tr
+                            key={seg.index}
+                            className={`transition-colors ${
+                              isPlaying ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <td className="py-3.5 px-6 max-w-sm">
+                              <div className="font-medium text-slate-900 leading-snug">
+                                {seo.title}
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-1 truncate">
+                                <span className="font-mono text-slate-600">{seo.filename}</span>
+                                {' · '}
+                                <span>{seo.hashtags}</span>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                              <div>
+                                {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5">
+                                {formatDuration(seg.duration)}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                              {formatBytes(seg.sizeBytes)}
+                            </td>
+                            <td className="py-3.5 px-6 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setVideoPlaybackError(null);
+                                    setSelectedSegmentIndex(seg.index);
+                                  }}
+                                  title="Putar pratinjau segmen"
+                                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                                    isPlaying
+                                      ? 'bg-blue-600 border-blue-600 text-white'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  <Play className="w-3 h-3" />
+                                  <span>Putar</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
+                                  title="Salin judul SEO dan hashtag"
+                                  className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  {isCopied ? (
+                                    <>
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                      <span className="text-emerald-700">Tersalin</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      <span>Judul</span>
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadProgress)}
+                                  onClick={() =>
+                                    void handleDownloadSegment(seg, seo.filename, segKey)
+                                  }
+                                  title="Unduh MP4 utuh (verifikasi byte-per-byte) ke Galeri/Download"
+                                  className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>
+                                    {downloadProgress?.key === segKey
+                                      ? `${downloadProgress.pct}%`
+                                      : 'MP4'}
+                                  </span>
+                                </button>
+                                <a
+                                  href="https://www.facebook.com/reels/create/"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() => handleUploadToFbReels(seg, seo)}
+                                  title="Salin judul SEO dan buka Facebook Reels untuk pilih video dari Galeri"
+                                  className="px-2.5 py-1.5 text-xs font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Upload</span>
+                                </a>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="px-6 py-10 text-center">
+                  <p className="text-sm font-medium text-slate-700">
+                    Belum ada segmen video yang diproses
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                    Tempel link Reels Facebook, unggah video lokal, atau jalankan Simulasi Demo untuk
+                    menghasilkan potongan video 15 menit beserta judul Auto-SEO.
+                  </p>
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+
+        {/* Job History Section */}
+        <section
+          id="riwayat"
+          className="mt-10 bg-white border border-slate-200 rounded-xl overflow-hidden"
+        >
+          <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                Riwayat Pemrosesan Video
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Pilih riwayat untuk memutar ulang atau mengunduh segmen video yang telah dibuat.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchJobs()}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Segarkan</span>
+            </button>
+          </div>
+
+          {jobs.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                    <th className="py-2.5 px-6">Judul / Sumber</th>
+                    <th className="py-2.5 px-4">Konfigurasi</th>
+                    <th className="py-2.5 px-4 text-right">Bagian</th>
+                    <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-6 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-sm">
+                  {jobs.map((job) => (
+                    <tr
+                      key={job.id}
+                      className={`transition-colors ${
+                        activeJobId === job.id ? 'bg-blue-50/50' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <td className="py-3 px-6 max-w-xs">
+                        <div className="font-medium text-slate-900 truncate">
+                          {job.metadata?.title ||
+                            (job.config.sourceType === 'facebook'
+                              ? job.config.facebookUrl
+                              : 'Video Pemrosesan')}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                          {new Date(job.createdAt).toLocaleTimeString('id-ID', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}{' '}
+                          · {job.config.sourceType === 'facebook' ? 'Facebook URL' : job.config.sourceType === 'demo' ? 'Simulasi Demo' : 'Upload Lokal'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        {[
+                          job.config.autoCut
+                            ? `Cut ${
+                                job.config.cutIntervalSeconds >= 60
+                                  ? `${job.config.cutIntervalSeconds / 60}m`
+                                  : `${job.config.cutIntervalSeconds}d`
+                              }`
+                            : 'Utuh',
+                          job.config.muteBacksound ? 'Mute Backsound' : 'Audio Asli',
+                          job.config.watermarkEnabled ? 'Watermark' : 'Polos',
+                        ].join(' · ')}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {job.segments.length}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap text-xs font-medium">
+                        {job.status === 'completed' ? (
+                          <span className="text-emerald-700">Selesai</span>
+                        ) : job.status === 'error' ? (
+                          <span className="text-red-700">Gagal</span>
+                        ) : (
+                          <span className="text-amber-700 tabular-nums">
+                            Memproses ({job.progress}%)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-6 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveJobId(job.id);
+                              setSelectedSegmentIndex(job.segments[0]?.index ?? null);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+                          >
+                            Buka
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Hapus riwayat"
+                            onClick={() => void handleDeleteJob(job.id)}
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded-md cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="px-6 py-8 text-center text-xs text-slate-500">
+              Riwayat pemrosesan video masih kosong.
+            </div>
+          )}
+        </section>
+      </main>
+      )}
+
+      <footer className="border-t border-slate-200 bg-white mt-12">
+        <div className="max-w-[1320px] mx-auto px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
+          <span>
+            ReelsCutter · Powered by{' '}
+            <a
+              href="https://limopancer.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-slate-700 font-medium hover:underline"
+            >
+              limopancer.com
+            </a>
+          </span>
+          <div className="flex flex-wrap items-center gap-4 font-medium">
+            <span className="text-slate-400">Sewa Lisensi:</span>
+            {publicInfo.contactWhatsapp && (
+              <a
+                href={publicInfo.contactWhatsapp}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-emerald-700 hover:underline"
+              >
+                WhatsApp
+              </a>
+            )}
+            {publicInfo.contactTiktok && (
+              <a
+                href={publicInfo.contactTiktok}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-slate-800 hover:underline"
+              >
+                TikTok
+              </a>
+            )}
+            <a
+              href={publicInfo.portalUrl || 'https://limopancer.com/reels/'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-blue-600 hover:underline"
+            >
+              limopancer.com/reels/
+            </a>
+          </div>
+        </div>
+      </footer>
+      <OfflineIndicator />
+    </div>
+  );
+}

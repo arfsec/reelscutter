@@ -1,0 +1,9 @@
+{
+  "appId": "com.limopancer.reelscutter",
+  "appName": "ReelsCutter",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true
+  }
+}

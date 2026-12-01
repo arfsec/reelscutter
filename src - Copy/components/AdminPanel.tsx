@@ -1,0 +1,1507 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Download,
+  FolderArchive,
+  KeyRound,
+  Lock,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Trash2,
+  Webhook,
+} from 'lucide-react';
+import { IntegrationConfigView, LicensePlan, LicenseRecord } from '../types';
+import { apiUrl } from '../utils/apiBase';
+
+interface AdminPanelProps {
+  adminToken: string | null;
+  initialTab?: 'licenses' | 'integration' | 'export';
+  onAdminAuthenticated: (token: string) => void;
+  onAdminLogout: () => void;
+  onOpenStudioAsAdmin: () => void;
+}
+
+const PLAN_OPTIONS: Array<{ id: LicensePlan; label: string; defaultDays: number }> = [
+  { id: 'trial', label: 'Trial (1 Hari)', defaultDays: 1 },
+  { id: 'weekly', label: 'Mingguan (7 Hari)', defaultDays: 7 },
+  { id: 'monthly', label: 'Bulanan (30 Hari)', defaultDays: 30 },
+  { id: 'yearly', label: 'Tahunan (365 Hari)', defaultDays: 365 },
+  { id: 'custom', label: 'Custom Hari', defaultDays: 14 },
+];
+
+const BUILD_APK_WORKFLOW_YML = `name: Build ReelsCutter New APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'URL Server Hosting ReelsCutter Anda (misal: https://app.limopancer.com)'
+        required: false
+        default: ''
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies & build web CSS/JS bundle
+        env:
+          INPUT_SRV_URL: \${{ github.event.inputs.server_url }}
+        run: |
+          npm install --legacy-peer-deps
+          if [ -n "$INPUT_SRV_URL" ]; then
+            echo "VITE_API_BASE_URL=$INPUT_SRV_URL" > .env.production
+          fi
+          npm run build
+
+      - name: Configure Capacitor Android & live server URL
+        env:
+          SRV_URL: \${{ github.event.inputs.server_url }}
+        run: |
+          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          if [ -n "$SRV_URL" ]; then
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+              cfg.server = { url: process.env.SRV_URL, cleartext: true };
+              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+            '
+          fi
+          npx cap add android || true
+          npx cap sync android
+
+      - name: Build New Debug APK with Gradle
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/ReelsCutter-New-APK.apk
+
+      - name: Upload New APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReelsCutter-New-APK
+          path: android/app/build/outputs/apk/debug/ReelsCutter-New-APK.apk
+`;
+
+export default function AdminPanel({
+  adminToken,
+  initialTab = 'licenses',
+  onAdminAuthenticated,
+  onAdminLogout,
+  onOpenStudioAsAdmin,
+}: AdminPanelProps) {
+  const [authStatus, setAuthStatus] = useState<{
+    needsSetup: boolean;
+    envOverride: boolean;
+  } | null>(null);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  // Dashboard state
+  const [activeTab, setActiveTab] = useState<'licenses' | 'integration' | 'export'>(initialTab);
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+  const [licenses, setLicenses] = useState<LicenseRecord[]>([]);
+  const [stats, setStats] = useState({
+    totalLicenses: 0,
+    activeLicenses: 0,
+    boundDevices: 0,
+    jobsToday: 0,
+  });
+  const [integration, setIntegration] = useState<IntegrationConfigView | null>(null);
+  const [loadingOverview, setLoadingOverview] = useState(false);
+  const [actionBanner, setActionBanner] = useState<string | null>(null);
+
+  // Filter & Search
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'expired' | 'suspended'>('all');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Create License Form
+  const [customerName, setCustomerName] = useState('');
+  const [customerContact, setCustomerContact] = useState('');
+  const [plan, setPlan] = useState<LicensePlan>('monthly');
+  const [durationDays, setDurationDays] = useState(30);
+  const [dailyLimit, setDailyLimit] = useState(20);
+  const [batchCount, setBatchCount] = useState(1);
+  const [notes, setNotes] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  // Integration & Contact Settings Form
+  const [intMode, setIntMode] = useState<'local' | 'remote'>('local');
+  const [remoteVerifyUrl, setRemoteVerifyUrl] = useState('');
+  const [remoteApiKey, setRemoteApiKey] = useState('');
+  const [webhookCallbackUrl, setWebhookCallbackUrl] = useState('');
+  const [portalUrlInput, setPortalUrlInput] = useState('https://limopancer.com');
+  const [contactWhatsappInput, setContactWhatsappInput] = useState('');
+  const [contactTiktokInput, setContactTiktokInput] = useState('');
+  const [announcementInput, setAnnouncementInput] = useState('');
+  const [revealedNewIntKey, setRevealedNewIntKey] = useState<string | null>(null);
+  const [savingInt, setSavingInt] = useState(false);
+  const [intError, setIntError] = useState<string | null>(null);
+  const [testApiOutput, setTestApiOutput] = useState<string | null>(null);
+  const [exportingTarget, setExportingTarget] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [apkServerUrlInput, setApkServerUrlInput] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const origin = window.location.origin;
+    if (origin.includes('ais-dev-')) {
+      return origin.replace('ais-dev-', 'ais-pre-');
+    }
+    return origin.startsWith('http') && !origin.includes('localhost') ? origin : '';
+  });
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const resp = await fetch(apiUrl('/api/admin/auth-status'));
+        if (resp.ok) {
+          const data = (await resp.json()) as { needsSetup: boolean; envOverride: boolean };
+          setAuthStatus(data);
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  }, []);
+
+  const fetchOverview = useCallback(async () => {
+    if (!adminToken) return;
+    setLoadingOverview(true);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/overview'), {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (resp.status === 401) {
+        onAdminLogout();
+        return;
+      }
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        stats: typeof stats;
+        licenses: LicenseRecord[];
+        integration: IntegrationConfigView;
+      };
+      setStats(data.stats);
+      setLicenses(data.licenses);
+      setIntegration(data.integration);
+      setIntMode(data.integration.mode);
+      setRemoteVerifyUrl(data.integration.remoteVerifyUrl);
+      setWebhookCallbackUrl(data.integration.webhookCallbackUrl);
+      setPortalUrlInput(data.integration.portalUrl || 'https://limopancer.com');
+      setContactWhatsappInput(data.integration.contactWhatsapp || '');
+      setContactTiktokInput(data.integration.contactTiktok || '');
+      setAnnouncementInput(data.integration.announcement || '');
+    } finally {
+      setLoadingOverview(false);
+    }
+  }, [adminToken, onAdminLogout]);
+
+  useEffect(() => {
+    if (adminToken) {
+      void fetchOverview();
+    }
+  }, [adminToken, fetchOverview]);
+
+  const handleAdminAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!passcodeInput.trim()) {
+      setAuthError('Masukkan password admin.');
+      return;
+    }
+    setAuthLoading(true);
+    try {
+      let currentNeedsSetup = Boolean(authStatus?.needsSetup);
+      if (!authStatus) {
+        try {
+          const stResp = await fetch(apiUrl('/api/admin/auth-status'));
+          if (stResp.ok) {
+            const stData = (await stResp.json()) as { needsSetup: boolean; envOverride: boolean };
+            setAuthStatus(stData);
+            currentNeedsSetup = Boolean(stData.needsSetup);
+          }
+        } catch {
+          // fallback to login
+        }
+      }
+      const endpoint = currentNeedsSetup ? '/api/admin/claim-setup' : '/api/admin/login';
+      const resp = await fetch(apiUrl(endpoint), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcodeInput.trim() }),
+      });
+      const data = (await resp.json()) as { token?: string; error?: string };
+      if (!resp.ok || !data.token) {
+        setAuthError(data.error || 'Autentikasi gagal.');
+        return;
+      }
+      setPasscodeInput('');
+      onAdminAuthenticated(data.token);
+    } catch {
+      setAuthError('Gagal menghubungi server.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleCopy = async (text: string, markerId: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // fallback ignored
+    }
+    setCopiedId(markerId);
+    window.setTimeout(() => {
+      setCopiedId((curr) => (curr === markerId ? null : curr));
+    }, 2000);
+  };
+
+  const handleCreateLicense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setCreating(true);
+    setActionBanner(null);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/licenses'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          customerName: customerName.trim() || 'Penyewa ReelsCutter',
+          customerContact: customerContact.trim(),
+          plan,
+          durationDays,
+          dailyLimit,
+          count: batchCount,
+          notes: notes.trim(),
+        }),
+      });
+      const data = (await resp.json()) as { licenses?: LicenseRecord[]; error?: string };
+      if (!resp.ok || !data.licenses) {
+        setActionBanner(data.error || 'Gagal membuat lisensi.');
+        return;
+      }
+      setCustomerName('');
+      setCustomerContact('');
+      setNotes('');
+      setActionBanner(
+        `${data.licenses.length} kunci lisensi baru dibuat: ${data.licenses[0].key}`
+      );
+      await fetchOverview();
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleLicenseAction = async (
+    id: string,
+    type: 'extend' | 'reset-device' | 'suspend' | 'activate' | 'revoke',
+    extraDays?: number
+  ) => {
+    if (!adminToken) return;
+    const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ type, extraDays }),
+    });
+    if (resp.ok) {
+      setActionBanner(
+        type === 'reset-device'
+          ? 'Kunci perangkat direset. User dapat mengaktifkan ulang di perangkat baru.'
+          : type === 'extend'
+            ? `Masa sewa diperpanjang +${extraDays || 30} hari.`
+            : 'Status lisensi diperbarui.'
+      );
+      await fetchOverview();
+    }
+  };
+
+  const handleDeleteLicense = async (id: string) => {
+    if (!adminToken) return;
+    const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (resp.ok) {
+      await fetchOverview();
+    }
+  };
+
+  const handleSaveIntegration = async (regenerateKey = false) => {
+    if (!adminToken) return;
+    setSavingInt(true);
+    setIntError(null);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/integration'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          mode: intMode,
+          remoteVerifyUrl: remoteVerifyUrl.trim(),
+          remoteApiKey: remoteApiKey.trim() || undefined,
+          webhookCallbackUrl: webhookCallbackUrl.trim(),
+          portalUrl: portalUrlInput.trim(),
+          contactWhatsapp: contactWhatsappInput.trim(),
+          contactTiktok: contactTiktokInput.trim(),
+          announcement: announcementInput.trim(),
+          regenerateKey,
+        }),
+      });
+      const data = (await resp.json()) as {
+        config?: IntegrationConfigView;
+        newlyGeneratedKey?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.config) {
+        setIntError(data.error || 'Gagal menyimpan pengaturan integrasi.');
+        return;
+      }
+      setIntegration(data.config);
+      setRemoteApiKey('');
+      if (data.newlyGeneratedKey) {
+        setRevealedNewIntKey(data.newlyGeneratedKey);
+      }
+      setActionBanner('Pengaturan integrasi & kontak sewa lisensi berhasil disimpan.');
+    } catch {
+      setIntError('Gagal menghubungi server.');
+    } finally {
+      setSavingInt(false);
+    }
+  };
+
+  const handleDownloadExportZip = async (
+    target: 'hosting' | 'github-apk' | 'portal',
+    defaultFilename: string
+  ) => {
+    if (!adminToken) return;
+    setExportError(null);
+    setExportingTarget(target);
+    try {
+      const serverParam =
+        target === 'github-apk' && apkServerUrlInput.trim()
+          ? `&serverUrl=${encodeURIComponent(apkServerUrlInput.trim())}`
+          : '';
+      const resp = await fetch(apiUrl(`/api/admin/export-package?target=${target}${serverParam}`), {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!resp.ok) {
+        let msg = `Gagal membuat ZIP (${resp.status}).`;
+        try {
+          const j = (await resp.json()) as { error?: string };
+          if (j.error) msg = j.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = defaultFilename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setActionBanner(`Paket ${defaultFilename} (sudah termasuk CSS & konfigurasi) berhasil diunduh.`);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Gagal mengekspor paket ZIP.');
+    } finally {
+      setExportingTarget(null);
+    }
+  };
+
+  const handleTestIssueEndpoint = async () => {
+    if (!revealedNewIntKey) {
+      setTestApiOutput(
+        'Klik "Buat Ulang Key Integrasi" terlebih dahulu untuk melihat kunci aktif, lalu jalankan uji coba.'
+      );
+      return;
+    }
+    try {
+      const resp = await fetch(apiUrl('/api/integration/licenses/issue'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Integration-Key': revealedNewIntKey,
+        },
+        body: JSON.stringify({
+          customerName: 'Tes Webhook limopancer.com',
+          customerContact: '08123456789',
+          plan: 'monthly',
+          durationDays: 30,
+          dailyLimit: 25,
+          orderId: `LP-${Date.now().toString().slice(-6)}`,
+        }),
+      });
+      const data = await resp.json();
+      setTestApiOutput(JSON.stringify(data, null, 2));
+      await fetchOverview();
+    } catch {
+      setTestApiOutput('Gagal menghubungi endpoint integrasi.');
+    }
+  };
+
+  const filteredLicenses = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return licenses.filter((lic) => {
+      if (statusFilter !== 'all' && lic.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        lic.key.toLowerCase().includes(q) ||
+        lic.customerName.toLowerCase().includes(q) ||
+        (lic.customerContact || '').toLowerCase().includes(q) ||
+        (lic.boundDeviceLabel || '').toLowerCase().includes(q)
+      );
+    });
+  }, [licenses, searchQuery, statusFilter]);
+
+  // --- Render Auth Screen if not logged in as Admin ---
+  if (!adminToken) {
+    return (
+      <div className="max-w-md mx-auto px-6 py-16">
+        <div className="bg-white border border-slate-200 rounded-xl p-8">
+          <p className="text-xs font-medium text-slate-500 mb-1.5">
+            Panel Admin · limopancer.com/reels/
+          </p>
+          <h1 className="font-display text-xl font-bold text-slate-900">
+            {authStatus?.needsSetup
+              ? 'Atur Password Admin Pertama Kali'
+              : 'Masuk Panel Admin Sewa Lisensi'}
+          </h1>
+          <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+            {authStatus?.needsSetup
+              ? 'Belum ada password admin tersimpan. Buat password baru (min. 6 karakter) untuk mengunci panel admin dan mengelola kunci lisensi.'
+              : 'Masukkan password admin untuk mengelola penyewa, masa aktif kunci, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.'}
+          </p>
+
+          <form onSubmit={handleAdminAuthSubmit} className="mt-5 space-y-4">
+            <div>
+              <label
+                htmlFor="admin-passcode"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                {authStatus?.needsSetup ? 'Buat Password Admin Baru' : 'Password Admin'}
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  id="admin-passcode"
+                  type="password"
+                  value={passcodeInput}
+                  onChange={(e) => {
+                    setPasscodeInput(e.target.value);
+                    setAuthError(null);
+                  }}
+                  placeholder="Minimal 6 karakter"
+                  className="w-full pl-10 pr-4 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+            </div>
+
+            {authError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authLoading}
+              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+            >
+              {authLoading
+                ? 'Memproses...'
+                : authStatus?.needsSetup
+                  ? 'Simpan Password & Buka Panel'
+                  : 'Masuk Panel Admin'}
+            </button>
+          </form>
+
+          <div className="mt-5 p-3.5 bg-blue-50 border border-blue-200 rounded-lg text-[11px] text-blue-900 space-y-1.5">
+            <div className="font-semibold flex items-center gap-1.5">
+              <FolderArchive className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>File ZIP Hosting &amp; GitHub APK Tersedia Setelah Login Admin:</span>
+            </div>
+            <ul className="space-y-0.5 text-blue-800 font-mono">
+              <li>1. ReelsCutter-Hosting-FullStack.zip</li>
+              <li>2. ReelsCutter-New-APK-GitHub.zip</li>
+              <li>3. AdminPanel-Limopancer-Reels-HTML-CSS.zip</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-[1320px] mx-auto px-6 py-8 space-y-8">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-medium text-slate-500 mb-1">
+            Panel Admin Sewa Lisensi · limopancer.com/reels/
+          </p>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+            Manajemen Lisensi (1 User 1 Key) &amp; Integrasi
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('export')}
+            className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+          >
+            <FolderArchive className="w-3.5 h-3.5" />
+            <span>Unduh ZIP Hosting &amp; APK</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenStudioAsAdmin}
+            className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer transition-colors whitespace-nowrap"
+          >
+            Buka Studio Video (Mode Admin)
+          </button>
+          <button
+            type="button"
+            onClick={() => void fetchOverview()}
+            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <RotateCcw className={`w-3.5 h-3.5 ${loadingOverview ? 'animate-spin' : ''}`} />
+            <span>Segarkan</span>
+          </button>
+          <button
+            type="button"
+            onClick={onAdminLogout}
+            className="px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg cursor-pointer whitespace-nowrap"
+          >
+            Keluar Admin
+          </button>
+        </div>
+      </div>
+
+      {/* 4-Column KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+        <div className="p-5">
+          <div className="text-xs text-slate-500">Total Kunci Lisensi</div>
+          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            {stats.totalLicenses}
+          </div>
+        </div>
+        <div className="p-5">
+          <div className="text-xs text-slate-500">Lisensi Aktif</div>
+          <div className="mt-1 font-display text-2xl font-bold text-emerald-700 tabular-nums">
+            {stats.activeLicenses}
+          </div>
+        </div>
+        <div className="p-5">
+          <div className="text-xs text-slate-500">Perangkat Terikat (1 User 1 Key)</div>
+          <div className="mt-1 font-display text-2xl font-bold text-blue-700 tabular-nums">
+            {stats.boundDevices}
+          </div>
+        </div>
+        <div className="p-5">
+          <div className="text-xs text-slate-500">Video Diproses Hari Ini</div>
+          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            {stats.jobsToday}
+          </div>
+        </div>
+      </div>
+
+      {actionBanner && (
+        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-medium text-emerald-900 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span>{actionBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="text-emerald-700 hover:underline cursor-pointer"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg w-fit">
+        <button
+          type="button"
+          onClick={() => setActiveTab('licenses')}
+          className={`px-4 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            activeTab === 'licenses'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Kelola Penyewa &amp; Kunci Lisensi
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('integration')}
+          className={`px-4 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            activeTab === 'integration'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          WA, TikTok, Pengumuman &amp; API
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('export')}
+          className={`px-4 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+            activeTab === 'export'
+              ? 'bg-white text-slate-900 shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Unduh ZIP Hosting &amp; GitHub APK
+        </button>
+      </div>
+
+      {activeTab === 'licenses' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* Left: Issue New Rental License */}
+          <form
+            onSubmit={handleCreateLicense}
+            className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-blue-600" />
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                Terbitkan Lisensi Sewa Baru
+              </h2>
+            </div>
+
+            <div>
+              <label htmlFor="cust-name" className="block text-xs font-medium text-slate-700 mb-1">
+                Nama Penyewa
+              </label>
+              <input
+                id="cust-name"
+                type="text"
+                required
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                placeholder="Contoh: Budi Santoso"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cust-contact"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                WhatsApp / Email Penyewa
+              </label>
+              <input
+                id="cust-contact"
+                type="text"
+                value={customerContact}
+                onChange={(e) => setCustomerContact(e.target.value)}
+                placeholder="0812xxxx / email@domain.com"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="plan-select" className="block text-xs font-medium text-slate-700 mb-1">
+                Paket Sewa
+              </label>
+              <select
+                id="plan-select"
+                value={plan}
+                onChange={(e) => {
+                  const nextPlan = e.target.value as LicensePlan;
+                  setPlan(nextPlan);
+                  const found = PLAN_OPTIONS.find((p) => p.id === nextPlan);
+                  if (found) setDurationDays(found.defaultDays);
+                }}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                {PLAN_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="dur-days" className="block text-xs font-medium text-slate-700 mb-1">
+                  Durasi (Hari)
+                </label>
+                <input
+                  id="dur-days"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={durationDays}
+                  onChange={(e) => setDurationDays(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="daily-limit"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Kuota/Hari
+                </label>
+                <input
+                  id="daily-limit"
+                  type="number"
+                  min={0}
+                  max={1000}
+                  value={dailyLimit}
+                  onChange={(e) => setDailyLimit(Number(e.target.value))}
+                  title="0 = Unlimited"
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="batch-count"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Jumlah Key
+                </label>
+                <input
+                  id="batch-count"
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={batchCount}
+                  onChange={(e) => setBatchCount(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Kuota/Hari = <span className="font-mono">0</span> berarti tanpa batas harian. Masa
+              aktif mulai berjalan saat kunci pertama kali diaktifkan penyewa.
+            </p>
+
+            <div>
+              <label htmlFor="lic-notes" className="block text-xs font-medium text-slate-700 mb-1">
+                Catatan Order (Opsional)
+              </label>
+              <input
+                id="lic-notes"
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Transfer BCA / Order #104"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={creating}
+              className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{creating ? 'Menerbitkan...' : 'Buat Kunci Lisensi'}</span>
+            </button>
+          </form>
+
+          {/* Right: License Table */}
+          <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: 'Semua' },
+                    { id: 'active', label: 'Aktif' },
+                    { id: 'expired', label: 'Habis' },
+                    { id: 'suspended', label: 'Ditangguhkan' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setStatusFilter(tab.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer transition-colors ${
+                      statusFilter === tab.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari kode lisensi, nama, perangkat..."
+                className="w-full sm:w-64 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+
+            {filteredLicenses.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                      <th className="py-2.5 px-5">Kunci Lisensi &amp; Penyewa</th>
+                      <th className="py-2.5 px-3">Masa Sewa</th>
+                      <th className="py-2.5 px-3">Perangkat (1 Key)</th>
+                      <th className="py-2.5 px-3 text-right">Kuota</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-5 text-right">Kelola</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 text-xs">
+                    {filteredLicenses.map((lic) => {
+                      const remainingDays = lic.expiresAt
+                        ? Math.max(
+                            0,
+                            Math.ceil(
+                              (new Date(lic.expiresAt).getTime() - Date.now()) / 86400000
+                            )
+                          )
+                        : lic.durationDays;
+                      const waText = `Halo ${lic.customerName}, berikut lisensi ReelsCutter (limopancer.com/reels/) Anda:\nKode Lisensi: ${lic.key}\nMasa Aktif: ${lic.durationDays} Hari (1 User 1 Key)`;
+
+                      return (
+                        <tr key={lic.id} className="hover:bg-slate-50">
+                          <td className="py-3 px-5">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-semibold text-slate-900">
+                                {lic.key}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(lic.key, `key:${lic.id}`)}
+                                title="Salin Kode Lisensi"
+                                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                              >
+                                {copiedId === `key:${lic.id}` ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            <div className="text-slate-700 font-medium mt-0.5">
+                              {lic.customerName}
+                              {lic.customerContact ? ` · ${lic.customerContact}` : ''}
+                            </div>
+                            {lic.notes && (
+                              <div className="text-[11px] text-slate-400 mt-0.5">{lic.notes}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 tabular-nums whitespace-nowrap">
+                            <div className="font-medium text-slate-900">
+                              {lic.activatedAt ? `${remainingDays} hari tersisa` : `${lic.durationDays} hari (Belum aktif)`}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {lic.expiresAt
+                                ? `s/d ${new Date(lic.expiresAt).toLocaleDateString('id-ID')}`
+                                : 'Mulai saat aktivasi'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 max-w-[160px]">
+                            {lic.boundDeviceId ? (
+                              <div className="flex items-center gap-1.5 text-slate-700">
+                                <Smartphone className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                <span className="truncate">{lic.boundDeviceLabel || 'Terkunci'}</span>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">Belum terikat</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {lic.usageCountToday}/{lic.dailyLimit === 0 ? '∞' : lic.dailyLimit}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap font-medium">
+                            {lic.status === 'active' ? (
+                              <span className="text-emerald-700">Aktif</span>
+                            ) : lic.status === 'suspended' ? (
+                              <span className="text-amber-700">Ditangguhkan</span>
+                            ) : lic.status === 'expired' ? (
+                              <span className="text-slate-500">Kedaluwarsa</span>
+                            ) : (
+                              <span className="text-red-700">Dicabut</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(waText, `wa:${lic.id}`)}
+                                className="px-2 py-1 text-[11px] font-medium border border-slate-200 rounded bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
+                              >
+                                {copiedId === `wa:${lic.id}` ? 'Tersalin' : 'Info WA'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleLicenseAction(lic.id, 'extend', 30)}
+                                className="px-2 py-1 text-[11px] font-medium border border-slate-200 rounded bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
+                              >
+                                +30h
+                              </button>
+                              {lic.boundDeviceId && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLicenseAction(lic.id, 'reset-device')}
+                                  className="px-2 py-1 text-[11px] font-medium border border-blue-200 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 cursor-pointer"
+                                >
+                                  Reset HP/PC
+                                </button>
+                              )}
+                              {lic.status === 'active' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLicenseAction(lic.id, 'suspend')}
+                                  className="px-2 py-1 text-[11px] font-medium border border-amber-200 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 cursor-pointer"
+                                >
+                                  Bekukan
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLicenseAction(lic.id, 'activate')}
+                                  className="px-2 py-1 text-[11px] font-medium border border-emerald-200 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 cursor-pointer"
+                                >
+                                  Aktifkan
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                aria-label="Hapus lisensi"
+                                onClick={() => void handleDeleteLicense(lic.id)}
+                                className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="px-6 py-12 text-center text-xs text-slate-500">
+                Belum ada kunci lisensi yang sesuai. Terbitkan kunci sewa pertama di panel sebelah
+                kiri.
+              </div>
+            )}
+          </div>
+        </div>
+      ) : activeTab === 'integration' ? (
+        /* TAB 2: Two-Way Integration & Rental Contacts */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* Left: Mode & Remote Verification */}
+          <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div className="flex items-center gap-2">
+              <Webhook className="w-4 h-4 text-blue-600" />
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                Koneksi Aplikasi ↔ Panel Admin limopancer.com/reels/
+              </h2>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setIntMode('local')}
+                className={`p-3 text-left rounded-lg border cursor-pointer transition-colors ${
+                  intMode === 'local'
+                    ? 'bg-blue-50 border-blue-600 text-blue-950'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <div className="text-xs font-semibold">Mode Server Lokal (Mandiri)</div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Aplikasi &amp; Panel Admin berjalan di server ini sekaligus.
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIntMode('remote')}
+                className={`p-3 text-left rounded-lg border cursor-pointer transition-colors ${
+                  intMode === 'remote'
+                    ? 'bg-blue-50 border-blue-600 text-blue-950'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <div className="text-xs font-semibold">Mode Pusat (Remote API)</div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Client memverifikasi lisensi langsung ke limopancer.com/reels/.
+                </div>
+              </button>
+            </div>
+
+            <div>
+              <label
+                htmlFor="remote-verify-url"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Endpoint Verifikasi Pusat (HTTPS)
+              </label>
+              <input
+                id="remote-verify-url"
+                type="url"
+                value={remoteVerifyUrl}
+                onChange={(e) => setRemoteVerifyUrl(e.target.value)}
+                placeholder="https://limopancer.com/reels/api/integration/licenses/verify"
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="remote-api-key"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                API Key Server Pusat{' '}
+                {integration?.remoteApiKeyConfigured ? '(Sudah tersimpan)' : '(Opsional)'}
+              </label>
+              <input
+                id="remote-api-key"
+                type="password"
+                value={remoteApiKey}
+                onChange={(e) => setRemoteApiKey(e.target.value)}
+                placeholder={
+                  integration?.remoteApiKeyConfigured
+                    ? 'Biarkan kosong jika tidak mengubah'
+                    : 'Tempel LP-INT-... dari server pusat'
+                }
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="webhook-callback-url"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Webhook Notifikasi ke limopancer.com/reels/ (Opsional, HTTPS)
+              </label>
+              <input
+                id="webhook-callback-url"
+                type="url"
+                value={webhookCallbackUrl}
+                onChange={(e) => setWebhookCallbackUrl(e.target.value)}
+                placeholder="https://limopancer.com/reels/api/webhook/license-activated"
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 space-y-3">
+              <h3 className="text-xs font-semibold text-slate-900">
+                Pengaturan Kontak Admin &amp; Pengumuman ke User
+              </h3>
+              <div>
+                <label
+                  htmlFor="contact-wa"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Nomor / Link WhatsApp Admin
+                </label>
+                <input
+                  id="contact-wa"
+                  type="text"
+                  value={contactWhatsappInput}
+                  onChange={(e) => setContactWhatsappInput(e.target.value)}
+                  placeholder="6281234567890 atau https://wa.me/6281234567890"
+                  className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="contact-tiktok"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Username / Link TikTok Admin
+                  </label>
+                  <input
+                    id="contact-tiktok"
+                    type="text"
+                    value={contactTiktokInput}
+                    onChange={(e) => setContactTiktokInput(e.target.value)}
+                    placeholder="@limopancer atau https://www.tiktok.com/@limopancer"
+                    className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="portal-url"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Website Utama
+                  </label>
+                  <input
+                    id="portal-url"
+                    type="url"
+                    value={portalUrlInput}
+                    onChange={(e) => setPortalUrlInput(e.target.value)}
+                    placeholder="https://limopancer.com"
+                    className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div>
+                <label
+                  htmlFor="user-announcement"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Pengumuman ke User (Kosongkan untuk sembunyikan)
+                </label>
+                <textarea
+                  id="user-announcement"
+                  rows={3}
+                  maxLength={400}
+                  value={announcementInput}
+                  onChange={(e) => setAnnouncementInput(e.target.value)}
+                  placeholder="Contoh: Promo sewa lisensi mingguan & bulanan! Hubungi WhatsApp admin untuk perpanjangan."
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg resize-y"
+                />
+              </div>
+            </div>
+
+            {intError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{intError}</span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={savingInt}
+              onClick={() => void handleSaveIntegration(false)}
+              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
+            >
+              {savingInt ? 'Menyimpan...' : 'Simpan Pengaturan Koneksi'}
+            </button>
+          </div>
+
+          {/* Right: Outbound API Key & Endpoints for limopancer.com/reels/ */}
+          <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  API Integrasi untuk limopancer.com/reels/
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Gunakan API ini agar sistem pembayaran/web di limopancer.com otomatis menerbitkan
+                  dan memverifikasi lisensi.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSaveIntegration(true)}
+                className="px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Buat Ulang Key</span>
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+              <div className="text-[11px] font-medium text-slate-500">
+                Header: <span className="font-mono text-slate-800">X-Integration-Key</span>
+              </div>
+              <div className="font-mono text-xs text-slate-900 break-all">
+                {revealedNewIntKey || integration?.integrationKeyPreview || 'LP-INT-••••'}
+              </div>
+              {revealedNewIntKey && (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-amber-700 font-medium">
+                    Salin key ini sekarang — tidak akan ditampilkan utuh lagi setelah halaman ditutup.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(revealedNewIntKey, 'intkey')}
+                    className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-slate-300 rounded cursor-pointer shrink-0"
+                  >
+                    {copiedId === 'intkey' ? 'Tersalin' : 'Salin Key'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <div className="p-3 border border-slate-200 rounded-lg">
+                <div className="font-mono font-semibold text-slate-900">
+                  POST /api/integration/licenses/issue
+                </div>
+                <p className="text-slate-600 mt-1">
+                  Terbitkan lisensi otomatis saat order sewa dibayar di limopancer.com/reels/. Body:{' '}
+                  <span className="font-mono">
+                    {`{"customerName":"...","plan":"monthly","durationDays":30,"dailyLimit":20}`}
+                  </span>
+                </p>
+              </div>
+              <div className="p-3 border border-slate-200 rounded-lg">
+                <div className="font-mono font-semibold text-slate-900">
+                  POST /api/integration/licenses/verify
+                </div>
+                <p className="text-slate-600 mt-1">
+                  Verifikasi kunci 1 User 1 Key dari aplikasi client lain. Body:{' '}
+                  <span className="font-mono">
+                    {`{"licenseKey":"RC-...","deviceId":"...","deviceLabel":"..."}`}
+                  </span>
+                </p>
+              </div>
+              <div className="p-3 border border-slate-200 rounded-lg">
+                <div className="font-mono font-semibold text-slate-900">
+                  POST /api/integration/licenses/action
+                </div>
+                <p className="text-slate-600 mt-1">
+                  Perpanjang, reset perangkat, bekukan, atau cabut lisensi jarak jauh. Body:{' '}
+                  <span className="font-mono">
+                    {`{"licenseKey":"RC-...","action":"extend|reset-device|suspend|revoke","extraDays":30}`}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => void handleTestIssueEndpoint()}
+                className="px-4 py-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg cursor-pointer"
+              >
+                Uji Terbitkan Lisensi via API Integrasi
+              </button>
+              {testApiOutput && (
+                <pre className="mt-3 p-3 bg-slate-950 text-slate-100 rounded-lg text-[11px] font-mono overflow-x-auto">
+                  {testApiOutput}
+                </pre>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* TAB 3: Export ZIP Packages for Hosting (with CSS) & GitHub -> Android APK */
+        <div className="space-y-6">
+          {exportError && (
+            <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{exportError}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Package 1: Hosting Full-Stack */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
+              <div>
+                <div className="flex items-center gap-2 text-blue-600 text-xs font-semibold">
+                  <FolderArchive className="w-4 h-4" />
+                  <span>1. Paket Hosting Server (Full-Stack)</span>
+                </div>
+                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
+                  ReelsCutter-Hosting-FullStack.zip
+                </h2>
+                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                  Siap upload ke VPS, Cloud Run, atau cPanel Node.js. Sudah berisi hasil compile{' '}
+                  <span className="font-mono">dist/</span> (lengkap dengan file{' '}
+                  <strong>CSS</strong> &amp; JS), ikon PWA, serta backend{' '}
+                  <span className="font-mono">server.ts</span>.
+                </p>
+                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
+                  <li>· Folder <span className="font-mono">dist/assets/*.css</span> sudah ter-compile</li>
+                  <li>· Termasuk panduan deploy <span className="font-mono">README-HOSTING.txt</span></li>
+                  <li>· Membutuhkan Node.js 20+ &amp; FFmpeg di server</li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(exportingTarget)}
+                onClick={() =>
+                  void handleDownloadExportZip('hosting', 'ReelsCutter-Hosting-FullStack.zip')
+                }
+                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingTarget === 'hosting'
+                    ? 'Menyiapkan ZIP Hosting...'
+                    : 'Unduh ZIP Hosting'}
+                </span>
+              </button>
+            </div>
+
+            {/* Package 2: GitHub -> New Android APK */}
+            <div className="bg-white border-2 border-blue-600 rounded-xl p-6 flex flex-col justify-between space-y-5">
+              <div>
+                <div className="flex items-center gap-2 text-blue-600 text-xs font-semibold">
+                  <Smartphone className="w-4 h-4" />
+                  <span>2. Paket GitHub → Build New APK</span>
+                </div>
+                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
+                  ReelsCutter-New-APK-GitHub.zip
+                </h2>
+                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                  Upload ke GitHub untuk menghasilkan file{' '}
+                  <span className="font-mono font-semibold">ReelsCutter-New-APK.apk</span> dengan
+                  koneksi server lisensi &amp; video yang sudah tertanam.
+                </p>
+
+                <div className="mt-3">
+                  <label
+                    htmlFor="apk-server-url"
+                    className="block text-[11px] font-semibold text-slate-700 mb-1"
+                  >
+                    URL Server Backend untuk New APK (Wajib agar tidak gagal terhubung):
+                  </label>
+                  <input
+                    id="apk-server-url"
+                    type="url"
+                    value={apkServerUrlInput}
+                    onChange={(e) => setApkServerUrlInput(e.target.value)}
+                    placeholder="https://app.limopancer.com"
+                    className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                  />
+                  <p className="mt-1 text-[10px] text-slate-500 leading-snug">
+                    Isi URL hosting Node.js Anda (hasil deploy ZIP Hosting) atau Shared App URL agar New APK langsung terhubung ke server lisensi.
+                  </p>
+                </div>
+
+                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
+                  <li>· Artifact Actions bernama <span className="font-mono">ReelsCutter-New-APK.apk</span></li>
+                  <li>· Sudah tertanam <span className="font-mono">VITE_API_BASE_URL</span> &amp; CORS Android</li>
+                  <li>· Tampilan user tetap bersih tanpa menu Admin/ZIP</li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(exportingTarget)}
+                onClick={() =>
+                  void handleDownloadExportZip('github-apk', 'ReelsCutter-New-APK-GitHub.zip')
+                }
+                className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingTarget === 'github-apk'
+                    ? 'Menyiapkan ZIP New APK...'
+                    : 'Unduh ZIP GitHub (New APK)'}
+                </span>
+              </button>
+            </div>
+
+            {/* Package 3: Panel Admin limopancer.com/reels/ HTML + CSS */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
+              <div>
+                <div className="flex items-center gap-2 text-emerald-700 text-xs font-semibold">
+                  <FolderArchive className="w-4 h-4" />
+                  <span>3. Panel Admin limopancer.com/reels/</span>
+                </div>
+                <h2 className="font-display text-base font-bold text-slate-900 mt-2">
+                  AdminPanel-Limopancer-Reels-HTML-CSS.zip
+                </h2>
+                <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+                  Tinggal upload &amp; extract ke <span className="font-mono">public_html/reels/</span> tanpa setting hosting apapun.
+                  Saat buka <span className="font-mono">limopancer.com/reels/</span>, Anda langsung buat/masukkan sandi admin dan kelola key, reset HP, WA, TikTok, serta pengumuman user.
+                </p>
+                <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
+                  <li>· Lengkap HTML + <span className="font-mono">style.css</span> + JS + <span className="font-mono">api.php</span> + <span className="font-mono">.htaccess</span></li>
+                  <li>· Tanpa database MySQL &amp; tanpa Node.js (otomatis simpan JSON aman)</li>
+                  <li>· Hanya minta Sandi Admin saat buka <span className="font-mono">limopancer.com/reels/</span></li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(exportingTarget)}
+                onClick={() =>
+                  void handleDownloadExportZip('portal', 'AdminPanel-Limopancer-Reels-HTML-CSS.zip')
+                }
+                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingTarget === 'portal'
+                    ? 'Menyiapkan ZIP Panel Admin...'
+                    : 'Unduh ZIP Panel Admin (/reels/)'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 text-slate-100 rounded-xl p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-sm font-bold text-white">
+                  Folder <span className="font-mono">.github</span> Ditolak / Gagal Upload Lewat Web GitHub?
+                </h3>
+                <p className="text-xs text-slate-300 mt-1">
+                  GitHub web sering memblokir upload langsung folder <span className="font-mono">.github</span>.
+                  Upload semua file lain dulu, lalu di GitHub klik <strong>Add file → Create new file</strong>,
+                  isi nama file persis <span className="font-mono text-blue-300">.github/workflows/build-apk.yml</span>,
+                  dan tempel isi script ini:
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopy(BUILD_APK_WORKFLOW_YML, 'wf-yml')}
+                className="px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                {copiedId === 'wf-yml' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Isi build-apk.yml Tersalin!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Salin Isi build-apk.yml</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

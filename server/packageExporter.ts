@@ -76,12 +76,15 @@ function buildStandaloneAdminReelsFiles(): {
   html: string;
   css: string;
   js: string;
+  php: string;
+  htaccess: string;
   readme: string;
 } {
   const info = getPublicLicenseInfo();
   const defaultWa = info.contactWhatsapp || '';
   const defaultTiktok = info.contactTiktok || '';
   const defaultSite = info.portalUrl || 'https://limopancer.com';
+  const defaultAnnouncement = info.announcement || '';
 
   const html = `<!doctype html>
 <html lang="id">
@@ -110,33 +113,25 @@ function buildStandaloneAdminReelsFiles(): {
     </header>
 
     <main class="container page-main">
-      <!-- LOGIN CARD -->
+      <!-- LOGIN CARD (Tanpa Setting URL / Hosting) -->
       <section id="auth-section" class="auth-wrap">
         <div class="card auth-card">
           <p class="eyebrow">Panel Admin · limopancer.com/reels/</p>
           <h1 id="auth-heading">Masuk Panel Admin Sewa Lisensi</h1>
           <p id="auth-desc" class="muted">
-            Hubungkan ke URL Server Aplikasi ReelsCutter Anda lalu masukkan password admin untuk mengelola kunci lisensi (1 User 1 Key).
+            Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), reset perangkat, nomor WhatsApp, TikTok, dan pengumuman user.
           </p>
 
           <form id="auth-form" class="stack-form">
             <div class="field">
-              <label for="api-base-url">URL Server Aplikasi ReelsCutter (HTTPS)</label>
-              <input
-                id="api-base-url"
-                type="url"
-                required
-                placeholder="https://app.limopancer.com"
-              />
-            </div>
-
-            <div class="field">
-              <label id="passcode-label" for="admin-passcode">Password Admin</label>
+              <label id="passcode-label" for="admin-passcode">Sandi Admin</label>
               <input
                 id="admin-passcode"
                 type="password"
                 required
-                placeholder="Minimal 6 karakter"
+                minlength="6"
+                autocomplete="current-password"
+                placeholder="Masukkan sandi admin (min. 6 karakter)"
               />
             </div>
 
@@ -174,8 +169,8 @@ function buildStandaloneAdminReelsFiles(): {
 
         <div class="tabs">
           <button type="button" class="tab-btn active" data-tab="licenses">Kelola Lisensi (1 Key)</button>
-          <button type="button" class="tab-btn" data-tab="settings">Kontak &amp; Integrasi API</button>
-          <button type="button" class="tab-btn" data-tab="packages">Unduh ZIP App &amp; APK</button>
+          <button type="button" class="tab-btn" data-tab="settings">WA, TikTok, Pengumuman &amp; API</button>
+          <button type="button" class="tab-btn" data-tab="packages">Hubungkan ke App &amp; APK</button>
         </div>
 
         <!-- TAB: LICENSES -->
@@ -255,22 +250,7 @@ function buildStandaloneAdminReelsFiles(): {
         <div id="tab-settings" class="tab-panel hidden">
           <div class="grid-2">
             <form id="settings-form" class="card stack-form">
-              <h2>Pengaturan Kontak &amp; Koneksi Server</h2>
-              <div class="field">
-                <label for="int-mode">Mode Verifikasi Lisensi</label>
-                <select id="int-mode">
-                  <option value="local">Mode Server Lokal (Mandiri)</option>
-                  <option value="remote">Mode Pusat (Remote API)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="remote-verify-url">Endpoint Verifikasi Pusat (HTTPS)</label>
-                <input id="remote-verify-url" type="url" placeholder="https://limopancer.com/reels/api/integration/licenses/verify" />
-              </div>
-              <div class="field">
-                <label for="webhook-url">Webhook Notifikasi (Opsional, HTTPS)</label>
-                <input id="webhook-url" type="url" placeholder="https://limopancer.com/reels/api/webhook" />
-              </div>
+              <h2>Pengaturan Kontak Admin &amp; Pengumuman User</h2>
               <div class="field">
                 <label for="set-wa">Nomor / Link WhatsApp Admin</label>
                 <input id="set-wa" type="text" value="${defaultWa}" placeholder="6281234567890" />
@@ -285,46 +265,58 @@ function buildStandaloneAdminReelsFiles(): {
               </div>
               <div class="field">
                 <label for="set-announcement">Pengumuman ke User (Kosongkan untuk sembunyikan)</label>
-                <textarea id="set-announcement" rows="3" maxlength="400" placeholder="Tulis pengumuman untuk user aplikasi..."></textarea>
+                <textarea id="set-announcement" rows="3" maxlength="400" placeholder="Tulis pengumuman untuk user aplikasi...">${defaultAnnouncement}</textarea>
+              </div>
+              <div class="field">
+                <label for="webhook-url">Webhook Notifikasi (Opsional, HTTPS)</label>
+                <input id="webhook-url" type="url" placeholder="https://limopancer.com/reels/webhook" />
               </div>
               <button type="submit" class="btn btn-dark full">Simpan Pengaturan</button>
             </form>
 
             <div class="card stack-form">
-              <h2>API Key Integrasi (X-Integration-Key)</h2>
+              <h2>Koneksi Integrasi &amp; Sinkronisasi App</h2>
               <p class="muted">
-                Gunakan header <code>X-Integration-Key</code> untuk menerbitkan atau memverifikasi lisensi otomatis dari sistem order Anda.
+                Endpoint verifikasi panel ini agar aplikasi ReelsCutter (VPS / Node.js / APK) langsung membaca kunci lisensi, WA, TikTok, dan pengumuman dari <code>limopancer.com/reels/</code>:
               </p>
-              <div class="code-box" id="int-key-preview">LP-INT-••••</div>
-              <button id="btn-regen-key" type="button" class="btn btn-outline">Buat Ulang Key Integrasi</button>
+              <div class="code-box mono" id="verify-endpoint-box"></div>
+              <div class="code-box mono" id="int-key-preview">LP-INT-••••</div>
+              <button id="btn-regen-key" type="button" class="btn btn-outline">Buat / Lihat Key Integrasi</button>
               <div class="endpoint-list">
-                <div><code>POST /api/integration/licenses/issue</code> — Terbitkan lisensi otomatis</div>
-                <div><code>POST /api/integration/licenses/verify</code> — Verifikasi 1 User 1 Key</div>
-                <div><code>POST /api/integration/licenses/action</code> — Extend / Reset HP / Suspend</div>
+                <div><code>POST ?route=/api/integration/licenses/verify</code> — Verifikasi 1 User 1 Key</div>
+                <div><code>POST ?route=/api/integration/licenses/issue</code> — Terbitkan lisensi otomatis</div>
+                <div><code>GET ?route=/api/license/public-info</code> — Sinkron WA, TikTok &amp; Pengumuman</div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- TAB: EXPORT ZIPS -->
+        <!-- TAB: CONNECT TO APP -->
         <div id="tab-packages" class="tab-panel hidden">
           <div class="grid-2">
             <div class="card stack-form">
-              <h2>1. Paket Hosting Aplikasi User (Full-Stack)</h2>
+              <h2>1. Hubungkan Aplikasi User ke limopancer.com/reels/</h2>
               <p class="muted">
-                Berisi aplikasi user yang bersih (hanya form Kode Lisensi), compiled CSS, PWA, dan server Express + FFmpeg.
+                Pada Panel Admin aplikasi ReelsCutter Anda (tab <strong>WA, TikTok, Pengumuman &amp; API</strong>), pilih <strong>Mode Pusat (Remote API)</strong> lalu tempel URL Endpoint Verifikasi dan Key Integrasi dari tab sebelah.
               </p>
+              <p class="muted">
+                Setelah terhubung, setiap key yang Anda buat/reset di <code>limopancer.com/reels/</code> serta nomor WA, TikTok, dan Pengumuman ke User otomatis aktif di aplikasi user dan APK.
+              </p>
+            </div>
+            <div class="card stack-form">
+              <h2>2. Unduh ZIP dari Server Aplikasi (Opsional)</h2>
+              <p class="muted">
+                Jika Anda juga menjalankan server Node.js ReelsCutter terpisah dan ingin mengunduh ulang paket ZIP Hosting/APK dari sini, masukkan URL server tersebut:
+              </p>
+              <div class="field">
+                <label for="remote-node-url">URL Server Node.js ReelsCutter (Opsional)</label>
+                <input id="remote-node-url" type="url" placeholder="https://app.limopancer.com" />
+              </div>
               <button type="button" class="btn btn-dark full" data-export="hosting">
                 Unduh ReelsCutter-Hosting-FullStack.zip
               </button>
-            </div>
-            <div class="card stack-form">
-              <h2>2. Paket GitHub → Build Android APK</h2>
-              <p class="muted">
-                Upload ke GitHub dan jalankan GitHub Actions untuk menghasilkan file Android APK aplikasi user.
-              </p>
               <button type="button" class="btn btn-primary full" data-export="github-apk">
-                Unduh ReelsCutter-GitHub-APK.zip
+                Unduh ReelsCutter-New-APK-GitHub.zip
               </button>
             </div>
           </div>
@@ -755,7 +747,6 @@ td {
 
   const js = `(function () {
   var state = {
-    baseUrl: '',
     token: '',
     needsSetup: false,
     licenses: [],
@@ -774,36 +765,41 @@ td {
     b.classList.remove('hidden');
   }
 
-  function apiFetch(path, options) {
+  function buildApiUrl(route) {
+    return './api.php?route=' + encodeURIComponent(route);
+  }
+
+  function apiFetch(route, options) {
     var opts = options || {};
     var headers = Object.assign({}, opts.headers || {});
     if (state.token) {
       headers['Authorization'] = 'Bearer ' + state.token;
     }
-    return fetch(state.baseUrl + path, Object.assign({}, opts, { headers: headers }));
+    return fetch(buildApiUrl(route), Object.assign({}, opts, { headers: headers }));
   }
 
   async function checkServerAuthStatus() {
-    var inputUrl = (el('api-base-url').value || '').trim().replace(/\\/$/, '');
-    if (!inputUrl) return;
-    state.baseUrl = inputUrl;
     try {
-      var resp = await fetch(state.baseUrl + '/api/admin/auth-status');
+      var resp = await fetch(buildApiUrl('/api/admin/auth-status'));
       if (resp.ok) {
         var data = await resp.json();
         state.needsSetup = Boolean(data.needsSetup);
         el('auth-heading').textContent = state.needsSetup
-          ? 'Atur Password Admin Pertama Kali'
+          ? 'Buat Sandi Admin Pertama Kali'
           : 'Masuk Panel Admin Sewa Lisensi';
+        el('auth-desc').textContent = state.needsSetup
+          ? 'Hosting siap digunakan. Buat sandi admin baru (minimal 6 karakter) untuk mengunci panel admin ini.'
+          : 'Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), reset perangkat, WhatsApp, TikTok, dan pengumuman user.';
         el('passcode-label').textContent = state.needsSetup
-          ? 'Buat Password Admin Baru'
-          : 'Password Admin';
+          ? 'Buat Sandi Admin Baru'
+          : 'Sandi Admin';
         el('btn-login-submit').textContent = state.needsSetup
-          ? 'Simpan Password & Masuk Panel'
+          ? 'Simpan Sandi & Masuk Panel'
           : 'Masuk Panel Admin';
       }
     } catch (_) {
-      // ignore until submit
+      el('auth-error').textContent = 'Pastikan file api.php ter-upload sejajar dengan index.html dan hosting mendukung PHP.';
+      el('auth-error').classList.remove('hidden');
     }
   }
 
@@ -823,14 +819,18 @@ td {
     renderLicenses();
 
     if (data.integration) {
-      el('int-mode').value = data.integration.mode || 'local';
-      el('remote-verify-url').value = data.integration.remoteVerifyUrl || '';
       el('webhook-url').value = data.integration.webhookCallbackUrl || '';
       el('set-wa').value = data.integration.contactWhatsapp || '';
       el('set-tiktok').value = data.integration.contactTiktok || '';
       el('set-portal').value = data.integration.portalUrl || 'https://limopancer.com';
       el('set-announcement').value = data.integration.announcement || '';
       el('int-key-preview').textContent = data.integration.integrationKeyPreview || 'LP-INT-••••';
+    }
+    var basePage = window.location.href.split('?')[0].split('#')[0].replace(/index\\.html$/i, '');
+    if (!basePage.endsWith('/')) basePage += '/';
+    var verifyBox = el('verify-endpoint-box');
+    if (verifyBox) {
+      verifyBox.textContent = basePage + 'api.php?route=/api/integration/licenses/verify';
     }
   }
 
@@ -961,23 +961,21 @@ td {
     el('auth-section').classList.remove('hidden');
   }
 
-  el('api-base-url').addEventListener('blur', checkServerAuthStatus);
-
   el('auth-form').addEventListener('submit', async function (e) {
     e.preventDefault();
     el('auth-error').classList.add('hidden');
     await checkServerAuthStatus();
     var passcode = el('admin-passcode').value.trim();
-    var endpoint = state.needsSetup ? '/api/admin/claim-setup' : '/api/admin/login';
+    var route = state.needsSetup ? '/api/admin/claim-setup' : '/api/admin/login';
     try {
-      var resp = await fetch(state.baseUrl + endpoint, {
+      var resp = await fetch(buildApiUrl(route), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: passcode })
       });
       var data = await resp.json();
       if (!resp.ok || !data.token) {
-        el('auth-error').textContent = data.error || 'Login admin gagal.';
+        el('auth-error').textContent = data.error || 'Sandi admin salah.';
         el('auth-error').classList.remove('hidden');
         return;
       }
@@ -988,7 +986,7 @@ td {
       el('topbar-actions').classList.remove('hidden');
       await loadOverview();
     } catch (_) {
-      el('auth-error').textContent = 'Gagal terhubung ke server. Pastikan URL HTTPS benar dan aktif.';
+      el('auth-error').textContent = 'Gagal memanggil api.php. Pastikan folder /reels/ berisi file api.php.';
       el('auth-error').classList.remove('hidden');
     }
   });
@@ -1057,8 +1055,6 @@ td {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        mode: el('int-mode').value,
-        remoteVerifyUrl: el('remote-verify-url').value.trim(),
         webhookCallbackUrl: el('webhook-url').value.trim(),
         contactWhatsapp: el('set-wa').value.trim(),
         contactTiktok: el('set-tiktok').value.trim(),
@@ -1067,7 +1063,7 @@ td {
       })
     });
     if (resp.ok) {
-      showBanner('Pengaturan kontak & integrasi disimpan.');
+      showBanner('Nomor WA Admin, TikTok Admin, dan Pengumuman ke User berhasil disimpan.');
       await loadOverview();
     }
   });
@@ -1081,49 +1077,662 @@ td {
     var data = await resp.json();
     if (resp.ok && data.newlyGeneratedKey) {
       el('int-key-preview').textContent = data.newlyGeneratedKey;
-      showBanner('Key integrasi baru dibuat: ' + data.newlyGeneratedKey);
+      showBanner('Key integrasi baru dibuat (salin sekarang): ' + data.newlyGeneratedKey);
     }
   });
 
   document.querySelectorAll('[data-export]').forEach(function (btn) {
     btn.addEventListener('click', async function () {
+      var nodeUrl = (el('remote-node-url').value || '').trim().replace(/\\/$/, '');
+      if (!nodeUrl) {
+        showBanner('Isi URL Server Node.js ReelsCutter terlebih dahulu jika ingin mengunduh ZIP App/APK dari sini.');
+        return;
+      }
       var target = btn.getAttribute('data-export');
-      var resp = await apiFetch('/api/admin/export-package?target=' + encodeURIComponent(target));
-      if (!resp.ok) return;
+      var extraQuery = target === 'github-apk' ? '&serverUrl=' + encodeURIComponent(nodeUrl) : '';
+      var resp = await fetch(nodeUrl + '/api/admin/export-package?target=' + encodeURIComponent(target) + extraQuery, {
+        headers: state.token ? { Authorization: 'Bearer ' + state.token } : {}
+      });
+      if (!resp.ok) {
+        showBanner('Gagal mengunduh ZIP dari server tersebut (pastikan sandi admin sama atau login langsung di server app).');
+        return;
+      }
       var blob = await resp.blob();
       var url = URL.createObjectURL(blob);
       var a = document.createElement('a');
       a.href = url;
-      a.download = target === 'github-apk' ? 'ReelsCutter-GitHub-APK.zip' : 'ReelsCutter-Hosting-FullStack.zip';
+      a.download = target === 'github-apk' ? 'ReelsCutter-New-APK-GitHub.zip' : 'ReelsCutter-Hosting-FullStack.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
     });
   });
+
+  void checkServerAuthStatus();
 })();
 `;
 
-  const readme = `PANDUAN UPLOAD PANEL ADMIN KE LIMOPANCER.COM/REELS/
-======================================================
-1. Ekstrak seluruh isi file ZIP ini ke folder public_html/reels/ pada hosting Anda.
-2. Pastikan ketiga file berada sejajar di folder /reels/:
+  const php = `<?php
+declare(strict_types=1);
+
+header('Content-Type: application/json; charset=utf-8');
+
+$origin = isset($_SERVER['HTTP_ORIGIN']) ? trim((string)$_SERVER['HTTP_ORIGIN']) : '';
+if ($origin !== '') {
+  header('Access-Control-Allow-Origin: ' . $origin);
+  header('Vary: Origin');
+  header('Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS');
+  header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Integration-Key');
+} else {
+  header('Access-Control-Allow-Origin: *');
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+  http_response_code(204);
+  exit;
+}
+
+$dataDir = __DIR__ . '/data';
+$storePath = $dataDir . '/licenses.json';
+
+if (!is_dir($dataDir)) {
+  @mkdir($dataDir, 0755, true);
+}
+if (!file_exists($dataDir . '/.htaccess')) {
+  @file_put_contents($dataDir . '/.htaccess', "Order allow,deny\\nDeny from all\\n<IfModule mod_authz_core.c>\\nRequire all denied\\n</IfModule>\\n");
+}
+if (!file_exists($dataDir . '/index.php')) {
+  @file_put_contents($dataDir . '/index.php', "<?php http_response_code(403); exit;\\n");
+}
+
+function sendJson(int $status, array $payload): void {
+  http_response_code($status);
+  echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+  exit;
+}
+
+function getHeaderValue(string $name): string {
+  $upper = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+  if (isset($_SERVER[$upper])) {
+    return trim((string)$_SERVER[$upper]);
+  }
+  if ($name === 'Authorization' && isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+    return trim((string)$_SERVER['REDIRECT_HTTP_AUTHORIZATION']);
+  }
+  if (function_exists('getallheaders')) {
+    foreach (getallheaders() as $k => $v) {
+      if (strcasecmp((string)$k, $name) === 0) {
+        return trim((string)$v);
+      }
+    }
+  }
+  return '';
+}
+
+function base64UrlEncode(string $data): string {
+  return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+}
+
+function base64UrlDecode(string $data): string {
+  $pad = strlen($data) % 4;
+  if ($pad > 0) {
+    $data .= str_repeat('=', 4 - $pad);
+  }
+  $decoded = base64_decode(strtr($data, '-_', '+/'), true);
+  return $decoded === false ? '' : $decoded;
+}
+
+function generateIntegrationKey(): array {
+  $raw = 'LP-INT-' . strtoupper(bin2hex(random_bytes(16)));
+  return [
+    'rawKey' => $raw,
+    'hash' => hash('sha256', $raw),
+    'preview' => substr($raw, 0, 10) . '••••' . substr($raw, -4),
+  ];
+}
+
+function generateLicenseKey(): string {
+  $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  $len = strlen($chars);
+  $blocks = [];
+  for ($b = 0; $b < 3; $b++) {
+    $part = '';
+    for ($i = 0; $i < 4; $i++) {
+      $part .= $chars[random_int(0, $len - 1)];
+    }
+    $blocks[] = $part;
+  }
+  return 'RC-' . implode('-', $blocks);
+}
+
+function generateUuid(): string {
+  $data = random_bytes(16);
+  $data[6] = chr((ord($data[6]) & 0x0f) | 0x40);
+  $data[8] = chr((ord($data[8]) & 0x3f) | 0x80);
+  return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
+}
+
+function sanitizePublicHttpUrl(string $raw, string $fallback): string {
+  $trimmed = trim($raw);
+  if ($trimmed === '') return '';
+  $parsed = @parse_url($trimmed);
+  if (is_array($parsed) && isset($parsed['scheme'])) {
+    $scheme = strtolower((string)$parsed['scheme']);
+    if ($scheme === 'https' || $scheme === 'http') {
+      return $trimmed;
+    }
+  }
+  if (preg_match('/^[0-9+]{8,18}$/', $trimmed)) {
+    $digits = preg_replace('/\\D/', '', $trimmed);
+    return 'https://wa.me/' . $digits . '?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter';
+  }
+  if (preg_match('/^@[a-zA-Z0-9._]{2,32}$/', $trimmed)) {
+    return 'https://www.tiktok.com/' . $trimmed;
+  }
+  return $fallback;
+}
+
+function defaultStore(): array {
+  $initKey = generateIntegrationKey();
+  return [
+    'sessionSecret' => bin2hex(random_bytes(32)),
+    'adminPassHash' => '',
+    'integrationApiKeyHash' => $initKey['hash'],
+    'integrationKeyPreview' => $initKey['preview'],
+    'integrationConfig' => [
+      'mode' => 'local',
+      'remoteVerifyUrl' => '',
+      'webhookCallbackUrl' => '',
+      'portalUrl' => 'https://limopancer.com',
+      'contactWhatsapp' => 'https://wa.me/6281234567890?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter',
+      'contactTiktok' => 'https://www.tiktok.com/@limopancer',
+      'announcement' => '',
+    ],
+    'licenses' => [],
+  ];
+}
+
+function loadStore(string $path): array {
+  if (!file_exists($path)) {
+    $init = defaultStore();
+    saveStore($path, $init);
+    return $init;
+  }
+  $raw = @file_get_contents($path);
+  if (!is_string($raw) || trim($raw) === '') {
+    $init = defaultStore();
+    saveStore($path, $init);
+    return $init;
+  }
+  $decoded = json_decode($raw, true);
+  if (!is_array($decoded) || !isset($decoded['licenses']) || !is_array($decoded['licenses'])) {
+    $init = defaultStore();
+    saveStore($path, $init);
+    return $init;
+  }
+  if (empty($decoded['sessionSecret'])) {
+    $decoded['sessionSecret'] = bin2hex(random_bytes(32));
+    saveStore($path, $decoded);
+  }
+  return $decoded;
+}
+
+function saveStore(string $path, array $store): void {
+  $fp = fopen($path, 'c+');
+  if ($fp === false) {
+    sendJson(500, ['error' => 'Gagal menulis file data/licenses.json. Periksa izin tulis folder /reels/data/.']);
+  }
+  flock($fp, LOCK_EX);
+  ftruncate($fp, 0);
+  rewind($fp);
+  fwrite($fp, json_encode($store, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+  fflush($fp);
+  flock($fp, LOCK_UN);
+  fclose($fp);
+}
+
+function signToken(array $payload, int $ttlSeconds, string $secret): string {
+  $payload['exp'] = time() + $ttlSeconds;
+  $encoded = base64UrlEncode((string)json_encode($payload));
+  $sig = base64UrlEncode(hash_hmac('sha256', $encoded, $secret, true));
+  return $encoded . '.' . $sig;
+}
+
+function verifyToken(string $token, string $secret): ?array {
+  $parts = explode('.', $token);
+  if (count($parts) !== 2) return null;
+  $encoded = $parts[0];
+  $sig = $parts[1];
+  $expected = base64UrlEncode(hash_hmac('sha256', $encoded, $secret, true));
+  if (!hash_equals($expected, $sig)) return null;
+  $decoded = json_decode(base64UrlDecode($encoded), true);
+  if (!is_array($decoded) || !isset($decoded['exp']) || (int)$decoded['exp'] < time()) {
+    return null;
+  }
+  return $decoded;
+}
+
+function requireAdmin(array $store): void {
+  $auth = getHeaderValue('Authorization');
+  $token = '';
+  if (stripos($auth, 'Bearer ') === 0) {
+    $token = trim(substr($auth, 7));
+  }
+  if ($token === '') {
+    sendJson(401, ['error' => 'Sesi admin berakhir. Silakan login kembali.']);
+  }
+  $payload = verifyToken($token, (string)$store['sessionSecret']);
+  if ($payload === null || ($payload['role'] ?? '') !== 'admin') {
+    sendJson(401, ['error' => 'Token admin tidak valid.']);
+  }
+}
+
+function requireIntegrationKey(array $store): void {
+  $raw = getHeaderValue('X-Integration-Key');
+  if ($raw === '') {
+    sendJson(401, ['error' => 'Header X-Integration-Key wajib diisi.']);
+  }
+  $candidate = hash('sha256', $raw);
+  if (!hash_equals((string)$store['integrationApiKeyHash'], $candidate)) {
+    sendJson(401, ['error' => 'X-Integration-Key tidak valid.']);
+  }
+}
+
+function refreshLicenseFields(array &$lic): bool {
+  $dirty = false;
+  $today = gmdate('Y-m-d');
+  if (($lic['usageDate'] ?? '') !== $today) {
+    $lic['usageDate'] = $today;
+    $lic['usageCountToday'] = 0;
+    $dirty = true;
+  }
+  if (($lic['status'] ?? '') === 'active' && !empty($lic['expiresAt'])) {
+    $expTs = strtotime((string)$lic['expiresAt']);
+    if ($expTs !== false && $expTs <= time()) {
+      $lic['status'] = 'expired';
+      $dirty = true;
+    }
+  }
+  return $dirty;
+}
+
+function getJsonBody(): array {
+  $raw = file_get_contents('php://input');
+  if (!is_string($raw) || trim($raw) === '') return [];
+  $decoded = json_decode($raw, true);
+  return is_array($decoded) ? $decoded : [];
+}
+
+$method = strtoupper((string)$_SERVER['REQUEST_METHOD']);
+$route = isset($_GET['route']) ? (string)$_GET['route'] : '';
+if ($route === '' && isset($_SERVER['PATH_INFO'])) {
+  $route = (string)$_SERVER['PATH_INFO'];
+}
+$route = '/' . ltrim($route, '/');
+
+$store = loadStore($storePath);
+
+if ($method === 'GET' && $route === '/api/license/public-info') {
+  $cfg = $store['integrationConfig'];
+  sendJson(200, [
+    'brand' => 'ReelsCutter',
+    'poweredBy' => 'limopancer.com',
+    'mode' => 'local',
+    'portalUrl' => $cfg['portalUrl'] ?? 'https://limopancer.com',
+    'contactWhatsapp' => $cfg['contactWhatsapp'] ?? '',
+    'contactTiktok' => $cfg['contactTiktok'] ?? '',
+    'announcement' => $cfg['announcement'] ?? '',
+  ]);
+}
+
+if ($method === 'GET' && $route === '/api/admin/auth-status') {
+  sendJson(200, [
+    'needsSetup' => empty($store['adminPassHash']),
+    'envOverride' => false,
+  ]);
+}
+
+if ($method === 'POST' && $route === '/api/admin/claim-setup') {
+  if (!empty($store['adminPassHash'])) {
+    sendJson(400, ['error' => 'Sandi admin sudah dibuat sebelumnya.']);
+  }
+  $body = getJsonBody();
+  $pass = trim((string)($body['passcode'] ?? ''));
+  if (strlen($pass) < 6) {
+    sendJson(400, ['error' => 'Sandi admin minimal 6 karakter.']);
+  }
+  $store['adminPassHash'] = password_hash($pass, PASSWORD_DEFAULT);
+  saveStore($storePath, $store);
+  $token = signToken(['role' => 'admin'], 43200, (string)$store['sessionSecret']);
+  sendJson(200, ['token' => $token]);
+}
+
+if ($method === 'POST' && $route === '/api/admin/login') {
+  if (empty($store['adminPassHash'])) {
+    sendJson(400, ['error' => 'Sandi admin belum diatur.']);
+  }
+  $body = getJsonBody();
+  $pass = trim((string)($body['passcode'] ?? ''));
+  if (!password_verify($pass, (string)$store['adminPassHash'])) {
+    sendJson(401, ['error' => 'Sandi admin salah.']);
+  }
+  $token = signToken(['role' => 'admin'], 43200, (string)$store['sessionSecret']);
+  sendJson(200, ['token' => $token]);
+}
+
+if ($method === 'GET' && $route === '/api/admin/overview') {
+  requireAdmin($store);
+  $dirty = false;
+  $today = gmdate('Y-m-d');
+  $activeCount = 0;
+  $boundCount = 0;
+  $jobsToday = 0;
+
+  foreach ($store['licenses'] as &$lic) {
+    if (refreshLicenseFields($lic)) {
+      $dirty = true;
+    }
+    if (($lic['status'] ?? '') === 'active') $activeCount++;
+    if (!empty($lic['boundDeviceId'])) $boundCount++;
+    if (($lic['usageDate'] ?? '') === $today) {
+      $jobsToday += (int)($lic['usageCountToday'] ?? 0);
+    }
+  }
+  unset($lic);
+
+  if ($dirty) {
+    saveStore($storePath, $store);
+  }
+
+  $cfg = $store['integrationConfig'];
+  sendJson(200, [
+    'stats' => [
+      'totalLicenses' => count($store['licenses']),
+      'activeLicenses' => $activeCount,
+      'boundDevices' => $boundCount,
+      'jobsToday' => $jobsToday,
+    ],
+    'licenses' => $store['licenses'],
+    'integration' => [
+      'mode' => $cfg['mode'] ?? 'local',
+      'remoteVerifyUrl' => $cfg['remoteVerifyUrl'] ?? '',
+      'remoteApiKeyConfigured' => false,
+      'integrationKeyPreview' => $store['integrationKeyPreview'] ?? 'LP-INT-••••',
+      'webhookCallbackUrl' => $cfg['webhookCallbackUrl'] ?? '',
+      'portalUrl' => $cfg['portalUrl'] ?? 'https://limopancer.com',
+      'contactWhatsapp' => $cfg['contactWhatsapp'] ?? '',
+      'contactTiktok' => $cfg['contactTiktok'] ?? '',
+      'announcement' => $cfg['announcement'] ?? '',
+    ],
+  ]);
+}
+
+if ($method === 'POST' && $route === '/api/admin/licenses') {
+  requireAdmin($store);
+  $body = getJsonBody();
+  $count = max(1, min(20, (int)($body['count'] ?? 1)));
+  $days = max(1, min(3650, (int)($body['durationDays'] ?? 30)));
+  $limit = max(0, min(1000, (int)($body['dailyLimit'] ?? 20)));
+  $plan = (string)($body['plan'] ?? 'monthly');
+  $custName = substr(trim((string)($body['customerName'] ?? 'Penyewa ReelsCutter')), 0, 80);
+  $custContact = substr(trim((string)($body['customerContact'] ?? '')), 0, 80);
+  $notes = substr(trim((string)($body['notes'] ?? '')), 0, 200);
+
+  $created = [];
+  for ($i = 0; $i < $count; $i++) {
+    $rec = [
+      'id' => generateUuid(),
+      'key' => generateLicenseKey(),
+      'customerName' => $count > 1 ? ($custName . ' #' . ($i + 1)) : ($custName !== '' ? $custName : 'Penyewa ReelsCutter'),
+      'customerContact' => $custContact !== '' ? $custContact : null,
+      'plan' => $plan,
+      'durationDays' => $days,
+      'dailyLimit' => $limit,
+      'status' => 'active',
+      'createdAt' => gmdate('c'),
+      'usageDate' => gmdate('Y-m-d'),
+      'usageCountToday' => 0,
+      'totalJobsRun' => 0,
+      'notes' => $notes !== '' ? $notes : null,
+    ];
+    array_unshift($store['licenses'], $rec);
+    $created[] = $rec;
+  }
+  saveStore($storePath, $store);
+  sendJson(201, ['licenses' => $created]);
+}
+
+if ($method === 'PATCH' && strpos($route, '/api/admin/licenses/') === 0) {
+  requireAdmin($store);
+  $id = urldecode(substr($route, strlen('/api/admin/licenses/')));
+  $body = getJsonBody();
+  $type = (string)($body['type'] ?? '');
+  $foundIdx = -1;
+  foreach ($store['licenses'] as $idx => $lic) {
+    if (($lic['id'] ?? '') === $id) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx === -1) {
+    sendJson(404, ['error' => 'Lisensi tidak ditemukan.']);
+  }
+  $lic = &$store['licenses'][$foundIdx];
+  refreshLicenseFields($lic);
+
+  if ($type === 'extend') {
+    $extra = max(1, min(3650, (int)($body['extraDays'] ?? 30)));
+    $baseTs = time();
+    if (!empty($lic['expiresAt'])) {
+      $parsed = strtotime((string)$lic['expiresAt']);
+      if ($parsed !== false && $parsed > $baseTs) {
+        $baseTs = $parsed;
+      }
+    }
+    $lic['expiresAt'] = gmdate('c', $baseTs + ($extra * 86400));
+    $lic['durationDays'] = (int)($lic['durationDays'] ?? 30) + $extra;
+    if (($lic['status'] ?? '') === 'expired') $lic['status'] = 'active';
+  } elseif ($type === 'reset-device') {
+    unset($lic['boundDeviceId'], $lic['boundDeviceLabel']);
+  } elseif ($type === 'suspend') {
+    $lic['status'] = 'suspended';
+  } elseif ($type === 'revoke') {
+    $lic['status'] = 'revoked';
+  } elseif ($type === 'activate') {
+    $lic['status'] = 'active';
+  }
+  unset($lic);
+
+  saveStore($storePath, $store);
+  sendJson(200, ['license' => $store['licenses'][$foundIdx]]);
+}
+
+if ($method === 'DELETE' && strpos($route, '/api/admin/licenses/') === 0) {
+  requireAdmin($store);
+  $id = urldecode(substr($route, strlen('/api/admin/licenses/')));
+  $before = count($store['licenses']);
+  $store['licenses'] = array_values(array_filter($store['licenses'], function ($lic) use ($id) {
+    return ($lic['id'] ?? '') !== $id;
+  }));
+  if (count($store['licenses']) === $before) {
+    sendJson(404, ['error' => 'Lisensi tidak ditemukan.']);
+  }
+  saveStore($storePath, $store);
+  sendJson(200, ['deleted' => true]);
+}
+
+if ($method === 'POST' && $route === '/api/admin/integration') {
+  requireAdmin($store);
+  $body = getJsonBody();
+  if (isset($body['webhookCallbackUrl'])) {
+    $store['integrationConfig']['webhookCallbackUrl'] = trim((string)$body['webhookCallbackUrl']);
+  }
+  if (isset($body['portalUrl'])) {
+    $store['integrationConfig']['portalUrl'] = sanitizePublicHttpUrl((string)$body['portalUrl'], 'https://limopancer.com');
+  }
+  if (isset($body['contactWhatsapp'])) {
+    $store['integrationConfig']['contactWhatsapp'] = sanitizePublicHttpUrl((string)$body['contactWhatsapp'], '');
+  }
+  if (isset($body['contactTiktok'])) {
+    $store['integrationConfig']['contactTiktok'] = sanitizePublicHttpUrl((string)$body['contactTiktok'], '');
+  }
+  if (isset($body['announcement'])) {
+    $store['integrationConfig']['announcement'] = substr(trim((string)$body['announcement']), 0, 400);
+  }
+
+  $newlyGeneratedKey = null;
+  if (!empty($body['regenerateKey'])) {
+    $next = generateIntegrationKey();
+    $store['integrationApiKeyHash'] = $next['hash'];
+    $store['integrationKeyPreview'] = $next['preview'];
+    $newlyGeneratedKey = $next['rawKey'];
+  }
+
+  saveStore($storePath, $store);
+  $cfg = $store['integrationConfig'];
+  $resp = [
+    'config' => [
+      'mode' => 'local',
+      'remoteVerifyUrl' => '',
+      'remoteApiKeyConfigured' => false,
+      'integrationKeyPreview' => $store['integrationKeyPreview'],
+      'webhookCallbackUrl' => $cfg['webhookCallbackUrl'] ?? '',
+      'portalUrl' => $cfg['portalUrl'] ?? 'https://limopancer.com',
+      'contactWhatsapp' => $cfg['contactWhatsapp'] ?? '',
+      'contactTiktok' => $cfg['contactTiktok'] ?? '',
+      'announcement' => $cfg['announcement'] ?? '',
+    ],
+  ];
+  if ($newlyGeneratedKey !== null) {
+    $resp['newlyGeneratedKey'] = $newlyGeneratedKey;
+  }
+  sendJson(200, $resp);
+}
+
+if ($method === 'POST' && $route === '/api/integration/licenses/verify') {
+  requireIntegrationKey($store);
+  $body = getJsonBody();
+  $key = strtoupper(trim((string)($body['licenseKey'] ?? '')));
+  $deviceId = substr(trim((string)($body['deviceId'] ?? '')), 0, 128);
+  $deviceLabel = substr(trim((string)($body['deviceLabel'] ?? 'Perangkat Aktif')), 0, 80);
+
+  if ($key === '' || strlen($deviceId) < 8) {
+    sendJson(400, ['valid' => false, 'error' => 'Kode lisensi atau ID perangkat tidak valid.']);
+  }
+
+  $foundIdx = -1;
+  foreach ($store['licenses'] as $idx => $lic) {
+    if (strtoupper((string)($lic['key'] ?? '')) === $key) {
+      $foundIdx = $idx;
+      break;
+    }
+  }
+  if ($foundIdx === -1) {
+    sendJson(403, ['valid' => false, 'error' => 'Kode lisensi tidak terdaftar. Hubungi admin limopancer.com untuk menyewa lisensi resmi.']);
+  }
+
+  $lic = &$store['licenses'][$foundIdx];
+  refreshLicenseFields($lic);
+  if (($lic['status'] ?? '') !== 'active') {
+    saveStore($storePath, $store);
+    sendJson(403, ['valid' => false, 'error' => 'Status lisensi tidak aktif: ' . ($lic['status'] ?? 'expired')]);
+  }
+  if (!empty($lic['boundDeviceId']) && $lic['boundDeviceId'] !== $deviceId) {
+    sendJson(403, ['valid' => false, 'error' => 'Lisensi ini sudah terkunci pada perangkat lain (' . ($lic['boundDeviceLabel'] ?? 'Perangkat Terdaftar') . '). Hubungi admin limopancer.com untuk Reset Perangkat.']);
+  }
+
+  if (empty($lic['activatedAt'])) {
+    $lic['activatedAt'] = gmdate('c');
+    $lic['expiresAt'] = gmdate('c', time() + ((int)($lic['durationDays'] ?? 30) * 86400));
+  }
+  $lic['boundDeviceId'] = $deviceId;
+  $lic['boundDeviceLabel'] = $deviceLabel;
+  $lic['lastUsedAt'] = gmdate('c');
+  saveStore($storePath, $store);
+
+  $expiresAt = (string)$lic['expiresAt'];
+  $daysRemaining = max(0, (int)ceil((strtotime($expiresAt) - time()) / 86400));
+
+  sendJson(200, [
+    'valid' => true,
+    'session' => [
+      'id' => $lic['id'],
+      'key' => $lic['key'],
+      'customerName' => $lic['customerName'],
+      'plan' => $lic['plan'],
+      'durationDays' => (int)$lic['durationDays'],
+      'expiresAt' => $expiresAt,
+      'daysRemaining' => $daysRemaining,
+      'dailyLimit' => (int)$lic['dailyLimit'],
+      'usageCountToday' => (int)($lic['usageCountToday'] ?? 0),
+      'boundDeviceLabel' => $deviceLabel,
+    ],
+  ]);
+}
+
+if ($method === 'POST' && $route === '/api/integration/licenses/issue') {
+  requireIntegrationKey($store);
+  $body = getJsonBody();
+  $days = max(1, min(3650, (int)($body['durationDays'] ?? 30)));
+  $limit = max(0, min(1000, (int)($body['dailyLimit'] ?? 20)));
+  $rec = [
+    'id' => generateUuid(),
+    'key' => generateLicenseKey(),
+    'customerName' => substr(trim((string)($body['customerName'] ?? 'Penyewa Order')), 0, 80),
+    'customerContact' => trim((string)($body['customerContact'] ?? '')) ?: null,
+    'plan' => (string)($body['plan'] ?? 'monthly'),
+    'durationDays' => $days,
+    'dailyLimit' => $limit,
+    'status' => 'active',
+    'createdAt' => gmdate('c'),
+    'usageDate' => gmdate('Y-m-d'),
+    'usageCountToday' => 0,
+    'totalJobsRun' => 0,
+  ];
+  array_unshift($store['licenses'], $rec);
+  saveStore($storePath, $store);
+  sendJson(201, ['license' => $rec]);
+}
+
+sendJson(404, ['error' => 'Endpoint tidak ditemukan.']);
+`;
+
+  const htaccess = `Options -Indexes
+DirectoryIndex index.html
+
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteRule ^data(/.*)?$ - [F,L]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^api/(.*)$ api.php?route=/api/$1 [QSA,L]
+</IfModule>
+`;
+
+  const readme = `PANDUAN UPLOAD PANEL ADMIN KE LIMOPANCER.COM/REELS/ (TANPA SETTING APAPUN)
+===========================================================================
+1. Upload file ZIP ini ke folder public_html/reels/ di hosting Anda.
+2. Klik Extract / Ekstrak agar file berikut berada sejajar di /reels/:
    - index.html
    - style.css
    - app.js
-3. Buka https://limopancer.com/reels/ di browser Anda.
-4. Masukkan URL Server Aplikasi ReelsCutter Anda (backend Node.js yang sudah di-hosting)
-   dan login dengan Password Admin.
-5. Dari limopancer.com/reels/, Anda dapat menerbitkan kode lisensi 1 User 1 Key,
-   reset perangkat penyewa, mengatur WA/TikTok, serta mengunduh ZIP Hosting & GitHub APK.
+   - api.php
+   - .htaccess
+3. Selesai! Tidak perlu setting database, Node.js, atau konfigurasi hosting apapun.
+4. Langsung buka https://limopancer.com/reels/ di browser Anda:
+   - Pertama kali: buat Sandi Admin baru (min. 6 karakter).
+   - Selanjutnya: cukup masukkan Sandi Admin dan login untuk membuat key,
+     reset perangkat (1 User 1 Key), mengatur WA Admin, TikTok Admin, dan Pengumuman ke User.
 `;
 
-  return { html, css, js, readme };
+  return { html, css, js, php, htaccess, readme };
 }
 
 export async function streamExportZipPackage(
   target: ExportPackageTarget,
-  res: Response
+  res: Response,
+  apkServerUrl?: string
 ): Promise<void> {
   const rootDir = process.cwd();
 
@@ -1133,7 +1742,7 @@ export async function streamExportZipPackage(
 
   const filenameMap: Record<ExportPackageTarget, string> = {
     hosting: 'ReelsCutter-Hosting-FullStack.zip',
-    'github-apk': 'ReelsCutter-GitHub-APK.zip',
+    'github-apk': 'ReelsCutter-New-APK-GitHub.zip',
     portal: 'AdminPanel-Limopancer-Reels-HTML-CSS.zip',
   };
 
@@ -1153,6 +1762,8 @@ export async function streamExportZipPackage(
     archive.append(adminPortal.html, { name: 'index.html' });
     archive.append(adminPortal.css, { name: 'style.css' });
     archive.append(adminPortal.js, { name: 'app.js' });
+    archive.append(adminPortal.php, { name: 'api.php' });
+    archive.append(adminPortal.htaccess, { name: '.htaccess' });
     archive.append(adminPortal.readme, { name: 'README-ADMIN-REELS.txt' });
     await archive.finalize();
     return;
@@ -1165,12 +1776,29 @@ export async function streamExportZipPackage(
     'vite.config.ts',
     'index.html',
     '.env.example',
-    'capacitor.config.json',
   ];
   for (const f of rootFiles) {
     const p = path.resolve(rootDir, f);
     if (fs.existsSync(p)) {
       archive.file(p, { name: f });
+    }
+  }
+
+  const capPath = path.resolve(rootDir, 'capacitor.config.json');
+  if (fs.existsSync(capPath)) {
+    if (target === 'github-apk' && apkServerUrl) {
+      try {
+        const capCfg = JSON.parse(fs.readFileSync(capPath, 'utf-8')) as Record<string, unknown>;
+        capCfg.server = {
+          url: apkServerUrl,
+          cleartext: true,
+        };
+        archive.append(JSON.stringify(capCfg, null, 2) + '\n', { name: 'capacitor.config.json' });
+      } catch {
+        archive.file(capPath, { name: 'capacitor.config.json' });
+      }
+    } else {
+      archive.file(capPath, { name: 'capacitor.config.json' });
     }
   }
 
@@ -1205,18 +1833,28 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
   } else {
     // github-apk includes full src/ (including src/index.css) + .github/workflows/build-apk.yml
     addDirectoryFiltered(archive, path.resolve(rootDir, 'src'), 'src');
-    addDirectoryFiltered(archive, path.resolve(rootDir, '.github'), '.github');
+    if (apkServerUrl) {
+      archive.append(`VITE_API_BASE_URL=${apkServerUrl}\n`, { name: '.env.production' });
+      const wfPath = path.resolve(rootDir, '.github', 'workflows', 'build-apk.yml');
+      if (fs.existsSync(wfPath)) {
+        const wfRaw = fs.readFileSync(wfPath, 'utf-8');
+        const patchedWf = wfRaw.replace(/default:\s*''/, `default: '${apkServerUrl.replace(/'/g, '')}'`);
+        archive.append(patchedWf, { name: '.github/workflows/build-apk.yml' });
+      }
+    } else {
+      addDirectoryFiltered(archive, path.resolve(rootDir, '.github'), '.github');
+    }
     if (fs.existsSync(path.resolve(rootDir, '.gitignore'))) {
       archive.file(path.resolve(rootDir, '.gitignore'), { name: '.gitignore' });
     }
-    const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI APK ANDROID
-==============================================================
-Paket ini sudah dilengkapi source code, Tailwind CSS (src/index.css + dist/assets/*.css),
+    const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI REELSCUTTER-NEW-APK
+====================================================================
+Paket ini sudah dilengkapi source code terbaru, Tailwind CSS (src/index.css + dist/assets/*.css),
 konfigurasi Capacitor (capacitor.config.json), dan GitHub Actions (.github/workflows/build-apk.yml).
-
-LANGKAH MENJADI APK:
-1. Buat repository baru di GitHub.com (Public atau Private).
-2. Ekstrak file ZIP ini di komputer/HP Anda, lalu upload semua isinya ke repository GitHub.
+${apkServerUrl ? `\nURL Server Backend sudah tertanam otomatis: ${apkServerUrl}\n` : ''}
+LANGKAH MENJADI NEW APK:
+1. Buat repository baru di GitHub.com (atau timpa/update repository lama Anda).
+2. Ekstrak file ZIP ini, lalu upload semua isinya ke repository GitHub.
    CATATAN PENTING JIKA FOLDER ".github" TIDAK BISA DI-UPLOAD LEWAT WEB GITHUB:
    - Upload semua file/folder lain selain ".github" terlebih dahulu, lalu Commit.
    - Setelah itu di halaman repository GitHub klik "Add file" -> "Create new file".
@@ -1224,12 +1862,10 @@ LANGKAH MENJADI APK:
    - Buka file build-apk.yml dari hasil ekstrak ZIP dengan Notepad, salin semua isinya,
      tempel ke GitHub, lalu klik "Commit changes".
 3. Masuk ke tab "Actions" di repository GitHub Anda (bukan tab Pull requests).
-   - Workflow "Build ReelsCutter Android APK" akan berjalan otomatis saat push,
-     atau klik "Run workflow" lalu isi "server_url" dengan URL hosting backend Anda
-     (misal: https://app.limopancer.com).
-4. Tunggu ±3-5 menit hingga selesai (centang hijau), lalu unduh file "ReelsCutter-Android-APK"
-   di bagian Artifacts.
-5. Ekstrak ZIP artifact tersebut untuk mendapatkan file app-debug.apk siap pasang di Android.
+   - Workflow "Build ReelsCutter New APK" akan berjalan otomatis saat push,
+     atau klik "Run workflow" lalu pastikan "server_url" terisi URL hosting backend Anda.
+4. Tunggu ±3-5 menit hingga selesai (centang hijau), lalu unduh artifact "ReelsCutter-New-APK".
+5. Ekstrak ZIP artifact tersebut untuk mendapatkan file ReelsCutter-New-APK.apk siap pasang di Android.
 `;
     archive.append(apkReadme, { name: 'README-GITHUB-APK.txt' });
   }

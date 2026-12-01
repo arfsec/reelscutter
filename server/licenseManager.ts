@@ -337,6 +337,50 @@ export function getPublicLicenseInfo() {
   };
 }
 
+let cachedRemotePublicInfo: { fetchedAt: number; data: Partial<ReturnType<typeof getPublicLicenseInfo>> } | null = null;
+
+export async function getPublicLicenseInfoAsync() {
+  const local = getPublicLicenseInfo();
+  if (local.mode !== 'remote' || !store.integrationConfig.remoteVerifyUrl) {
+    return local;
+  }
+  const now = Date.now();
+  if (cachedRemotePublicInfo && now - cachedRemotePublicInfo.fetchedAt < 15000) {
+    return { ...local, ...cachedRemotePublicInfo.data };
+  }
+  try {
+    const rawVerify = store.integrationConfig.remoteVerifyUrl.trim();
+    const derivedPublicUrl = rawVerify.includes('route=/api/integration/licenses/verify')
+      ? rawVerify.replace('route=/api/integration/licenses/verify', 'route=/api/license/public-info')
+      : rawVerify.replace(/\/api\/integration\/licenses\/verify\/?$/i, '/api/license/public-info');
+    const safeUrl = await validateSafeIntegrationUrl(derivedPublicUrl);
+    const resp = await fetch(safeUrl.toString(), {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (resp.ok) {
+      const remote = (await resp.json()) as Partial<ReturnType<typeof getPublicLicenseInfo>>;
+      const merged: Partial<ReturnType<typeof getPublicLicenseInfo>> = {};
+      if (typeof remote.portalUrl === 'string' && remote.portalUrl) {
+        merged.portalUrl = sanitizePublicHttpUrl(remote.portalUrl, local.portalUrl);
+      }
+      if (typeof remote.contactWhatsapp === 'string') {
+        merged.contactWhatsapp = sanitizePublicHttpUrl(remote.contactWhatsapp, '');
+      }
+      if (typeof remote.contactTiktok === 'string') {
+        merged.contactTiktok = sanitizePublicHttpUrl(remote.contactTiktok, '');
+      }
+      if (typeof remote.announcement === 'string') {
+        merged.announcement = remote.announcement.trim().slice(0, 400);
+      }
+      cachedRemotePublicInfo = { fetchedAt: now, data: merged };
+      return { ...local, ...merged };
+    }
+  } catch {
+    // Fallback gracefully to local settings when remote panel is unreachable
+  }
+  return local;
+}
+
 export function listAllLicenses(): LicenseRecord[] {
   let dirty = false;
   const list = store.licenses.map((lic) => {

@@ -15,6 +15,7 @@ import {
   getAdminAuthStatus,
   getIntegrationConfigView,
   getPublicLicenseInfo,
+  getPublicLicenseInfoAsync,
   listAllLicenses,
   loginAdmin,
   recordLicenseJobUsage,
@@ -297,10 +298,14 @@ async function startServer(): Promise<void> {
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
-    if (origin && (req.path.startsWith('/api/admin') || req.path.startsWith('/api/integration') || req.path === '/api/health')) {
+    if (origin && req.path.startsWith('/api/')) {
       const allowedOrigins = new Set<string>([
         'https://limopancer.com',
         'https://www.limopancer.com',
+        'https://localhost',
+        'http://localhost',
+        'capacitor://localhost',
+        'ionic://localhost',
       ]);
       const customOrigin = (process.env.ADMIN_ALLOWED_ORIGIN || '').trim();
       if (customOrigin) allowedOrigins.add(customOrigin);
@@ -315,8 +320,8 @@ async function startServer(): Promise<void> {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Integration-Key');
-        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Integration-Key, Range');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Range, Content-Length, Accept-Ranges');
       }
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -332,8 +337,8 @@ async function startServer(): Promise<void> {
 
   // --- Public License Info & Activation (1 User 1 Key) ---
 
-  app.get('/api/license/public-info', (_req: Request, res: Response) => {
-    res.json(getPublicLicenseInfo());
+  app.get('/api/license/public-info', async (_req: Request, res: Response) => {
+    res.json(await getPublicLicenseInfoAsync());
   });
 
   app.post('/api/license/activate', async (req: Request, res: Response) => {
@@ -520,7 +525,18 @@ async function startServer(): Promise<void> {
       const rawTarget = String(req.query.target || 'hosting');
       const target: ExportPackageTarget =
         rawTarget === 'github-apk' || rawTarget === 'portal' ? rawTarget : 'hosting';
-      await streamExportZipPackage(target, res);
+      let cleanServerUrl = '';
+      if (typeof req.query.serverUrl === 'string' && req.query.serverUrl.trim()) {
+        try {
+          const parsed = new URL(req.query.serverUrl.trim());
+          if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            cleanServerUrl = parsed.origin;
+          }
+        } catch {
+          // ignore malformed serverUrl
+        }
+      }
+      await streamExportZipPackage(target, res, cleanServerUrl || undefined);
     } catch (err) {
       if (!res.headersSent) {
         res.status(500).json({

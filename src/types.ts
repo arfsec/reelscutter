@@ -117,6 +117,7 @@ export interface IntegrationConfigView {
   portalUrl: string;
   contactWhatsapp: string;
   contactTiktok: string;
+  announcement: string;
 }
 
 export interface PublicLicenseInfo {
@@ -126,5 +127,6 @@ export interface PublicLicenseInfo {
   portalUrl: string;
   contactWhatsapp: string;
   contactTiktok: string;
+  announcement: string;
 }
 

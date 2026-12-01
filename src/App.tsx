@@ -10,6 +10,7 @@ import {
   FolderArchive,
   Link2,
   Loader2,
+  Megaphone,
   Play,
   RotateCcw,
   Scissors,
@@ -103,18 +104,10 @@ export default function App() {
 
   // Auth & SPA view state (tokens kept strictly in React memory)
   const [viewMode, setViewMode] = useState<'studio' | 'admin'>(() =>
-    typeof window !== 'undefined' && window.location.pathname.includes('/admin')
+    typeof window !== 'undefined' && /^\/(admin|reels)(\/|$)/i.test(window.location.pathname)
       ? 'admin'
       : 'studio'
   );
-  const [adminInitialTab, setAdminInitialTab] = useState<'licenses' | 'integration' | 'export'>(
-    'licenses'
-  );
-  const openAdminTab = useCallback((tab: 'licenses' | 'integration' | 'export') => {
-    setAdminInitialTab(tab);
-    setViewMode('admin');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
   const [licenseToken, setLicenseToken] = useState<string | null>(null);
   const [licenseSession, setLicenseSession] = useState<ActiveLicenseSession | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -122,10 +115,11 @@ export default function App() {
     brand: 'ReelsCutter',
     poweredBy: 'limopancer.com',
     mode: 'local',
-    portalUrl: 'https://limopancer.com/reels/',
+    portalUrl: 'https://limopancer.com',
     contactWhatsapp:
       'https://wa.me/6281234567890?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter',
     contactTiktok: 'https://www.tiktok.com/@limopancer',
+    announcement: '',
   });
 
   useEffect(() => {
@@ -609,70 +603,47 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: strictly 3 zones separated by gap-8 */}
+      {/* Top Bar Contract: clean user-only navigation when in studio mode */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
         <div className="max-w-[1320px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <button
-            type="button"
-            onClick={() => setViewMode('studio')}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-          >
+          <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             ReelsCutter
-          </button>
+          </span>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <button
-              type="button"
-              onClick={() => {
-                setViewMode('studio');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className={`hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                viewMode === 'studio' ? 'text-slate-900 font-semibold' : ''
-              }`}
-            >
-              Studio Video
-            </button>
-            {viewMode === 'studio' && activeStudioBearer && (
-              <>
-                <a
-                  href="#segmen"
-                  className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Daftar Segmen
-                </a>
-                <a
-                  href="#riwayat"
-                  className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Riwayat Video
-                </a>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => openAdminTab('licenses')}
-              className={`hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                viewMode === 'admin' && adminInitialTab !== 'export'
-                  ? 'text-blue-600 font-semibold'
-                  : ''
-              }`}
-            >
-              Panel Admin
-            </button>
-            <button
-              type="button"
-              onClick={() => openAdminTab('export')}
-              className={`inline-flex items-center gap-1.5 hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                viewMode === 'admin' && adminInitialTab === 'export'
-                  ? 'text-blue-600 font-semibold'
-                  : ''
-              }`}
-            >
-              <FolderArchive className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span>Unduh ZIP</span>
-            </button>
-          </nav>
+          {viewMode === 'studio' && activeStudioBearer ? (
+            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+              <a
+                href="#studio"
+                className="text-slate-900 font-semibold hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              >
+                Studio Video
+              </a>
+              <a
+                href="#segmen"
+                className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              >
+                Daftar Segmen
+              </a>
+              <a
+                href="#riwayat"
+                className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              >
+                Riwayat Video
+              </a>
+            </nav>
+          ) : (
+            <span className="hidden md:inline text-xs font-medium text-slate-500">
+              Powered by{' '}
+              <a
+                href="https://limopancer.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-slate-800 hover:underline font-semibold"
+              >
+                limopancer.com
+              </a>
+            </span>
+          )}
 
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
@@ -692,25 +663,7 @@ export default function App() {
               >
                 Proses Video Baru
               </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => openAdminTab('export')}
-                  className="md:hidden px-3 py-2 text-xs font-semibold text-slate-900 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5"
-                >
-                  <FolderArchive className="w-3.5 h-3.5 text-blue-600" />
-                  <span>ZIP</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openAdminTab('licenses')}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Panel Admin
-                </button>
-              </>
-            )}
+            ) : null}
           </div>
         </div>
       </header>
@@ -719,7 +672,6 @@ export default function App() {
         <main className="flex-1">
           <AdminPanel
             adminToken={adminToken}
-            initialTab={adminInitialTab}
             onAdminAuthenticated={(token) => setAdminToken(token)}
             onAdminLogout={() => {
               setAdminToken(null);
@@ -739,8 +691,6 @@ export default function App() {
               setLicenseSession(session);
               setViewMode('studio');
             }}
-            onOpenAdmin={() => openAdminTab('licenses')}
-            onOpenExportZip={() => openAdminTab('export')}
           />
         </main>
       ) : (
@@ -809,6 +759,13 @@ export default function App() {
             )}
           </div>
         </div>
+
+        {publicInfo.announcement && (
+          <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3 text-xs text-amber-950">
+            <Megaphone className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="leading-relaxed whitespace-pre-line">{publicInfo.announcement}</div>
+          </div>
+        )}
 
         {/* 2-Column Workbench */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -2106,12 +2063,12 @@ export default function App() {
               </a>
             )}
             <a
-              href={publicInfo.portalUrl || 'https://limopancer.com/reels/'}
+              href={publicInfo.portalUrl || 'https://limopancer.com'}
               target="_blank"
               rel="noopener noreferrer"
               className="text-blue-600 hover:underline"
             >
-              limopancer.com/reels/
+              limopancer.com
             </a>
           </div>
         </div>

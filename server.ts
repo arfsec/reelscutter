@@ -295,6 +295,37 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (origin && (req.path.startsWith('/api/admin') || req.path.startsWith('/api/integration') || req.path === '/api/health')) {
+      const allowedOrigins = new Set<string>([
+        'https://limopancer.com',
+        'https://www.limopancer.com',
+      ]);
+      const customOrigin = (process.env.ADMIN_ALLOWED_ORIGIN || '').trim();
+      if (customOrigin) allowedOrigins.add(customOrigin);
+      try {
+        const portal = getPublicLicenseInfo().portalUrl;
+        if (portal) allowedOrigins.add(new URL(portal).origin);
+      } catch {
+        // ignore invalid URL
+      }
+
+      if (allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Integration-Key');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
   });
@@ -473,6 +504,7 @@ async function startServer(): Promise<void> {
         portalUrl: req.body?.portalUrl,
         contactWhatsapp: req.body?.contactWhatsapp,
         contactTiktok: req.body?.contactTiktok,
+        announcement: req.body?.announcement,
         regenerateKey: Boolean(req.body?.regenerateKey),
       });
       res.json(result);

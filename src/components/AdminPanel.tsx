@@ -34,6 +34,71 @@ const PLAN_OPTIONS: Array<{ id: LicensePlan; label: string; defaultDays: number 
   { id: 'custom', label: 'Custom Hari', defaultDays: 14 },
 ];
 
+const BUILD_APK_WORKFLOW_YML = `name: Build ReelsCutter Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'URL Server Hosting ReelsCutter Anda (misal: https://reels.limopancer.com)'
+        required: false
+        default: ''
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies & build web CSS/JS bundle
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Configure Capacitor Android & optional live server URL
+        env:
+          SRV_URL: \${{ github.event.inputs.server_url }}
+        run: |
+          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          if [ -n "$SRV_URL" ]; then
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+              cfg.server = { url: process.env.SRV_URL, cleartext: true };
+              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+            '
+          fi
+          npx cap add android || true
+          npx cap sync android
+
+      - name: Build Debug APK with Gradle
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReelsCutter-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+`;
+
 export default function AdminPanel({
   adminToken,
   initialTab = 'licenses',
@@ -85,9 +150,10 @@ export default function AdminPanel({
   const [remoteVerifyUrl, setRemoteVerifyUrl] = useState('');
   const [remoteApiKey, setRemoteApiKey] = useState('');
   const [webhookCallbackUrl, setWebhookCallbackUrl] = useState('');
-  const [portalUrlInput, setPortalUrlInput] = useState('https://limopancer.com/reels/');
+  const [portalUrlInput, setPortalUrlInput] = useState('https://limopancer.com');
   const [contactWhatsappInput, setContactWhatsappInput] = useState('');
   const [contactTiktokInput, setContactTiktokInput] = useState('');
+  const [announcementInput, setAnnouncementInput] = useState('');
   const [revealedNewIntKey, setRevealedNewIntKey] = useState<string | null>(null);
   const [savingInt, setSavingInt] = useState(false);
   const [intError, setIntError] = useState<string | null>(null);
@@ -132,9 +198,10 @@ export default function AdminPanel({
       setIntMode(data.integration.mode);
       setRemoteVerifyUrl(data.integration.remoteVerifyUrl);
       setWebhookCallbackUrl(data.integration.webhookCallbackUrl);
-      setPortalUrlInput(data.integration.portalUrl || 'https://limopancer.com/reels/');
+      setPortalUrlInput(data.integration.portalUrl || 'https://limopancer.com');
       setContactWhatsappInput(data.integration.contactWhatsapp || '');
       setContactTiktokInput(data.integration.contactTiktok || '');
+      setAnnouncementInput(data.integration.announcement || '');
     } finally {
       setLoadingOverview(false);
     }
@@ -282,6 +349,7 @@ export default function AdminPanel({
           portalUrl: portalUrlInput.trim(),
           contactWhatsapp: contactWhatsappInput.trim(),
           contactTiktok: contactTiktokInput.trim(),
+          announcement: announcementInput.trim(),
           regenerateKey,
         }),
       });
@@ -582,7 +650,7 @@ export default function AdminPanel({
               : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          Kontak Sewa &amp; Integrasi API
+          WA, TikTok, Pengumuman &amp; API
         </button>
         <button
           type="button"
@@ -1036,7 +1104,7 @@ export default function AdminPanel({
 
             <div className="pt-3 border-t border-slate-200 space-y-3">
               <h3 className="text-xs font-semibold text-slate-900">
-                Kontak Sewa Lisensi (Ditampilkan di Halaman Login &amp; Portal ZIP)
+                Pengaturan Kontak Admin &amp; Pengumuman ke User
               </h3>
               <div>
                 <label
@@ -1060,7 +1128,7 @@ export default function AdminPanel({
                     htmlFor="contact-tiktok"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    Username / Link TikTok
+                    Username / Link TikTok Admin
                   </label>
                   <input
                     id="contact-tiktok"
@@ -1076,17 +1144,34 @@ export default function AdminPanel({
                     htmlFor="portal-url"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    URL Portal Website
+                    Website Utama
                   </label>
                   <input
                     id="portal-url"
                     type="url"
                     value={portalUrlInput}
                     onChange={(e) => setPortalUrlInput(e.target.value)}
-                    placeholder="https://limopancer.com/reels/"
+                    placeholder="https://limopancer.com"
                     className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
                   />
                 </div>
+              </div>
+              <div>
+                <label
+                  htmlFor="user-announcement"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Pengumuman ke User (Kosongkan untuk sembunyikan)
+                </label>
+                <textarea
+                  id="user-announcement"
+                  rows={3}
+                  maxLength={400}
+                  value={announcementInput}
+                  onChange={(e) => setAnnouncementInput(e.target.value)}
+                  placeholder="Contoh: Promo sewa lisensi mingguan & bulanan! Hubungi WhatsApp admin untuk perpanjangan."
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg resize-y"
+                />
               </div>
             </div>
 
@@ -1293,25 +1378,26 @@ export default function AdminPanel({
               </button>
             </div>
 
-            {/* Package 3: Portal limopancer.com/reels/ HTML + CSS */}
+            {/* Package 3: Panel Admin limopancer.com/reels/ HTML + CSS */}
             <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
               <div>
                 <div className="flex items-center gap-2 text-emerald-700 text-xs font-semibold">
                   <FolderArchive className="w-4 h-4" />
-                  <span>3. Portal Web limopancer.com/reels/</span>
+                  <span>3. Panel Admin limopancer.com/reels/</span>
                 </div>
                 <h2 className="font-display text-base font-bold text-slate-900 mt-2">
-                  Portal-Limopancer-Reels-HTML-CSS.zip
+                  AdminPanel-Limopancer-Reels-HTML-CSS.zip
                 </h2>
                 <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                  Khusus shared hosting (cPanel <span className="font-mono">public_html/reels/</span>).
-                  Berisi <span className="font-mono">index.html</span>, file{' '}
-                  <strong><span className="font-mono">style.css</span></strong> terpisah, dan tombol
-                  WhatsApp, TikTok, serta penghubung server lisensi.
+                  Upload ke shared hosting (cPanel <span className="font-mono">public_html/reels/</span>).
+                  Berisi <span className="font-mono">index.html</span>,{' '}
+                  <strong><span className="font-mono">style.css</span></strong>, dan{' '}
+                  <span className="font-mono">app.js</span> lengkap untuk mengelola kunci lisensi
+                  1 User 1 Key langsung dari <span className="font-mono">limopancer.com/reels/</span>.
                 </p>
                 <ul className="mt-3 space-y-1 text-[11px] text-slate-500">
                   <li>· 100% statis (HTML + <span className="font-mono">style.css</span> + JS), tanpa Node.js</li>
-                  <li>· Otomatis memakai link WA &amp; TikTok dari pengaturan Anda</li>
+                  <li>· Login admin, buat/reset/bekukan key &amp; atur WA/TikTok</li>
                   <li>· Siap upload langsung ke folder <span className="font-mono">/reels/</span></li>
                 </ul>
               </div>
@@ -1319,16 +1405,49 @@ export default function AdminPanel({
                 type="button"
                 disabled={Boolean(exportingTarget)}
                 onClick={() =>
-                  void handleDownloadExportZip('portal', 'Portal-Limopancer-Reels-HTML-CSS.zip')
+                  void handleDownloadExportZip('portal', 'AdminPanel-Limopancer-Reels-HTML-CSS.zip')
                 }
                 className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
                 <span>
                   {exportingTarget === 'portal'
-                    ? 'Menyiapkan ZIP Portal...'
-                    : 'Unduh ZIP Portal (HTML + CSS)'}
+                    ? 'Menyiapkan ZIP Panel Admin...'
+                    : 'Unduh ZIP Panel Admin (/reels/)'}
                 </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 text-slate-100 rounded-xl p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-sm font-bold text-white">
+                  Folder <span className="font-mono">.github</span> Ditolak / Gagal Upload Lewat Web GitHub?
+                </h3>
+                <p className="text-xs text-slate-300 mt-1">
+                  GitHub web sering memblokir upload langsung folder <span className="font-mono">.github</span>.
+                  Upload semua file lain dulu, lalu di GitHub klik <strong>Add file → Create new file</strong>,
+                  isi nama file persis <span className="font-mono text-blue-300">.github/workflows/build-apk.yml</span>,
+                  dan tempel isi script ini:
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopy(BUILD_APK_WORKFLOW_YML, 'wf-yml')}
+                className="px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                {copiedId === 'wf-yml' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Isi build-apk.yml Tersalin!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Salin Isi build-apk.yml</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

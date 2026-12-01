@@ -29,6 +29,7 @@ interface StoredIntegrationConfig {
   portalUrl?: string;
   contactWhatsapp?: string;
   contactTiktok?: string;
+  announcement?: string;
 }
 
 interface LicenseStoreSchema {
@@ -115,7 +116,7 @@ function loadStore(): LicenseStoreSchema {
       mode: 'local',
       remoteVerifyUrl: 'https://limopancer.com/reels/api/integration/licenses/verify',
       webhookCallbackUrl: '',
-      portalUrl: 'https://limopancer.com/reels/',
+      portalUrl: 'https://limopancer.com',
       contactWhatsapp: 'https://wa.me/6281234567890?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter',
       contactTiktok: 'https://www.tiktok.com/@limopancer',
     },
@@ -326,12 +327,13 @@ export function getPublicLicenseInfo() {
     brand: 'ReelsCutter',
     poweredBy: 'limopancer.com',
     mode: store.integrationConfig.mode,
-    portalUrl: store.integrationConfig.portalUrl || 'https://limopancer.com/reels/',
+    portalUrl: store.integrationConfig.portalUrl || 'https://limopancer.com',
     contactWhatsapp:
       store.integrationConfig.contactWhatsapp ??
       'https://wa.me/6281234567890?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter',
     contactTiktok:
       store.integrationConfig.contactTiktok ?? 'https://www.tiktok.com/@limopancer',
+    announcement: store.integrationConfig.announcement || '',
   };
 }
 
@@ -359,12 +361,13 @@ export function getIntegrationConfigView(): IntegrationConfigView {
     remoteApiKeyConfigured: Boolean(store.integrationConfig.remoteApiKey),
     integrationKeyPreview: store.integrationKeyPreview,
     webhookCallbackUrl: store.integrationConfig.webhookCallbackUrl || '',
-    portalUrl: store.integrationConfig.portalUrl || 'https://limopancer.com/reels/',
+    portalUrl: store.integrationConfig.portalUrl || 'https://limopancer.com',
     contactWhatsapp:
       store.integrationConfig.contactWhatsapp ??
       'https://wa.me/6281234567890?text=Halo%20Admin%2C%20saya%20ingin%20sewa%20lisensi%20ReelsCutter',
     contactTiktok:
       store.integrationConfig.contactTiktok ?? 'https://www.tiktok.com/@limopancer',
+    announcement: store.integrationConfig.announcement || '',
   };
 }
 
@@ -376,6 +379,7 @@ export async function updateIntegrationSettings(params: {
   portalUrl?: string;
   contactWhatsapp?: string;
   contactTiktok?: string;
+  announcement?: string;
   regenerateKey?: boolean;
 }): Promise<{ config: IntegrationConfigView; newlyGeneratedKey?: string }> {
   if (params.mode === 'remote') {
@@ -388,8 +392,11 @@ export async function updateIntegrationSettings(params: {
   }
 
   if (typeof params.remoteVerifyUrl === 'string' && params.remoteVerifyUrl.trim()) {
-    await validateSafeIntegrationUrl(params.remoteVerifyUrl.trim());
-    store.integrationConfig.remoteVerifyUrl = params.remoteVerifyUrl.trim();
+    const trimmedVerify = params.remoteVerifyUrl.trim();
+    if (params.mode === 'remote' || trimmedVerify !== store.integrationConfig.remoteVerifyUrl) {
+      await validateSafeIntegrationUrl(trimmedVerify);
+    }
+    store.integrationConfig.remoteVerifyUrl = trimmedVerify;
   }
 
   if (typeof params.remoteApiKey === 'string' && params.remoteApiKey.trim()) {
@@ -407,7 +414,7 @@ export async function updateIntegrationSettings(params: {
   if (typeof params.portalUrl === 'string') {
     store.integrationConfig.portalUrl = sanitizePublicHttpUrl(
       params.portalUrl,
-      'https://limopancer.com/reels/'
+      'https://limopancer.com'
     );
   }
   if (typeof params.contactWhatsapp === 'string') {
@@ -421,6 +428,9 @@ export async function updateIntegrationSettings(params: {
       params.contactTiktok,
       ''
     );
+  }
+  if (typeof params.announcement === 'string') {
+    store.integrationConfig.announcement = params.announcement.trim().slice(0, 400);
   }
 
   let newlyGeneratedKey: string | undefined;
@@ -573,7 +583,7 @@ export function activateLicenseLocally(params: {
 
   const lic = store.licenses.find((l) => l.key.toUpperCase() === normalizedKey);
   if (!lic) {
-    throw new Error('Kode lisensi tidak terdaftar. Sewa lisensi resmi di limopancer.com/reels/.');
+    throw new Error('Kode lisensi tidak terdaftar. Hubungi admin limopancer.com untuk menyewa lisensi resmi.');
   }
 
   refreshLicenseComputedFields(lic);

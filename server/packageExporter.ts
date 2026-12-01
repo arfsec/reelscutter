@@ -10,16 +10,43 @@ const execFileAsync = promisify(execFile);
 
 export type ExportPackageTarget = 'hosting' | 'github-apk' | 'portal';
 
+function getLatestMtimeMs(targetPath: string): number {
+  if (!fs.existsSync(targetPath)) return 0;
+  const stat = fs.statSync(targetPath);
+  if (stat.isFile()) return stat.mtimeMs;
+  if (!stat.isDirectory()) return 0;
+  let latest = stat.mtimeMs;
+  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    const childPath = path.resolve(targetPath, entry.name);
+    const childMtime = getLatestMtimeMs(childPath);
+    if (childMtime > latest) latest = childMtime;
+  }
+  return latest;
+}
+
 async function ensureProductionDistBuilt(): Promise<void> {
-  const distIndex = path.resolve(process.cwd(), 'dist', 'index.html');
-  const distAssetsDir = path.resolve(process.cwd(), 'dist', 'assets');
+  const rootDir = process.cwd();
+  const distIndex = path.resolve(rootDir, 'dist', 'index.html');
+  const distAssetsDir = path.resolve(rootDir, 'dist', 'assets');
   const hasCss =
     fs.existsSync(distAssetsDir) &&
     fs.readdirSync(distAssetsDir).some((file) => file.endsWith('.css'));
 
-  if (!fs.existsSync(distIndex) || !hasCss) {
+  let needsRebuild = !fs.existsSync(distIndex) || !hasCss;
+  if (!needsRebuild) {
+    const distMtime = fs.statSync(distIndex).mtimeMs;
+    const latestSrcMtime = Math.max(
+      getLatestMtimeMs(path.resolve(rootDir, 'src')),
+      getLatestMtimeMs(path.resolve(rootDir, 'index.html'))
+    );
+    if (latestSrcMtime > distMtime) {
+      needsRebuild = true;
+    }
+  }
+
+  if (needsRebuild) {
     await execFileAsync('npm', ['run', 'build'], {
-      cwd: process.cwd(),
+      cwd: rootDir,
       timeout: 120000,
     });
   }
@@ -45,174 +72,272 @@ function addDirectoryFiltered(
   }
 }
 
-function buildStandalonePortalFiles(): {
+function buildStandaloneAdminReelsFiles(): {
   html: string;
   css: string;
   js: string;
   readme: string;
 } {
   const info = getPublicLicenseInfo();
-  const safeWa = info.contactWhatsapp || 'https://wa.me/6281234567890';
-  const safeTiktok = info.contactTiktok || 'https://www.tiktok.com/@limopancer';
-  const safePortal = info.portalUrl || 'https://limopancer.com/reels/';
+  const defaultWa = info.contactWhatsapp || '';
+  const defaultTiktok = info.contactTiktok || '';
+  const defaultSite = info.portalUrl || 'https://limopancer.com';
 
   const html = `<!doctype html>
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ReelsCutter — Sewa Lisensi Resmi · Powered by limopancer.com</title>
+    <title>Panel Admin ReelsCutter — limopancer.com/reels/</title>
     <meta
       name="description"
-      content="Sewa lisensi resmi ReelsCutter (1 User 1 Key) — Download Reels Facebook, Auto Cut 15 Menit, Auto Mute Backsound, Penanda Part, dan Watermark Hak Cipta."
+      content="Panel Admin Sewa Lisensi ReelsCutter (1 User 1 Key) untuk limopancer.com/reels/"
     />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="container topbar-inner">
-        <a href="#top" class="brand">ReelsCutter</a>
-        <nav class="nav-links">
-          <a href="#fitur">Fitur</a>
-          <a href="#paket">Paket Sewa</a>
-          <a href="#kontak">Hubungi Admin</a>
-        </nav>
-        <a href="${safeWa}" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
-          Sewa via WhatsApp
-        </a>
+        <div>
+          <span class="brand">Panel Admin ReelsCutter</span>
+          <span class="subbrand">limopancer.com/reels/</span>
+        </div>
+        <div id="topbar-actions" class="topbar-actions hidden">
+          <button id="btn-refresh" type="button" class="btn btn-outline">Segarkan</button>
+          <button id="btn-logout" type="button" class="btn btn-danger-outline">Keluar Admin</button>
+        </div>
       </div>
     </header>
 
-    <main id="top" class="container page-main">
-      <section class="hero">
-        <p class="eyebrow">ReelsCutter · Powered by limopancer.com</p>
-        <h1>Download &amp; Potong Video Reels Facebook per 15 Menit Secara Otomatis</h1>
-        <p class="lead">
-          Dilengkapi Auto Mute Backsound untuk suara percakapan jernih, penanda Part otomatis di layar
-          video, watermark hak cipta, dan Auto Judul SEO siap upload. Sistem lisensi resmi
-          <strong>1 User 1 Key</strong>.
-        </p>
-
-        <div class="cta-row">
-          <a href="${safeWa}" target="_blank" rel="noopener noreferrer" class="btn btn-wa">
-            Chat WhatsApp Admin
-          </a>
-          <a href="${safeTiktok}" target="_blank" rel="noopener noreferrer" class="btn btn-tiktok">
-            TikTok @limopancer
-          </a>
-          <a href="${safePortal}" target="_blank" rel="noopener noreferrer" class="btn btn-outline">
-            limopancer.com/reels/
-          </a>
-        </div>
-      </section>
-
-      <section id="fitur" class="grid-4">
-        <article class="card">
-          <h3>Auto Cut 15 Menit</h3>
-          <p>Memecah video panjang menjadi Part 01, Part 02, hingga Tamat berformat MP4 universal.</p>
-        </article>
-        <article class="card">
-          <h3>Auto Mute Backsound</h3>
-          <p>Meredam musik latar stereo dan mengutamakan kejernihan suara percakapan.</p>
-        </article>
-        <article class="card">
-          <h3>Penanda Part &amp; Watermark</h3>
-          <p>Label PART dan judul cerita tampil di atas video plus watermark teks/logo hak cipta.</p>
-        </article>
-        <article class="card">
-          <h3>Auto Judul SEO &amp; Upload</h3>
-          <p>Judul &amp; hashtag otomatis disalin dan langsung membuka composer Facebook Reels.</p>
-        </article>
-      </section>
-
-      <section id="paket" class="pricing-section">
-        <h2>Pilihan Paket Sewa Lisensi (1 User 1 Key)</h2>
-        <div class="grid-3">
-          <article class="price-card">
-            <div class="plan-name">Paket Mingguan</div>
-            <div class="plan-days">7 Hari Aktif</div>
-            <ul>
-              <li>Terkunci 1 perangkat terdaftar</li>
-              <li>Auto Cut, Mute Backsound &amp; Watermark</li>
-              <li>Support reset perangkat oleh admin</li>
-            </ul>
-            <a href="${safeWa}" target="_blank" rel="noopener noreferrer" class="btn btn-primary full">
-              Pesan Paket 7 Hari
-            </a>
-          </article>
-
-          <article class="price-card featured">
-            <div class="plan-name">Paket Bulanan (Populer)</div>
-            <div class="plan-days">30 Hari Aktif</div>
-            <ul>
-              <li>Terkunci 1 perangkat terdaftar</li>
-              <li>Semua fitur Auto Judul SEO &amp; Penanda Part</li>
-              <li>Prioritas perpanjangan &amp; reset perangkat</li>
-            </ul>
-            <a href="${safeWa}" target="_blank" rel="noopener noreferrer" class="btn btn-wa full">
-              Pesan Paket 30 Hari
-            </a>
-          </article>
-
-          <article class="price-card">
-            <div class="plan-name">Paket Tahunan</div>
-            <div class="plan-days">365 Hari Aktif</div>
-            <ul>
-              <li>Hemat untuk kreator &amp; tim konten rutin</li>
-              <li>Pembaruan fitur penuh limopancer.com</li>
-              <li>Dukungan integrasi server mandiri</li>
-            </ul>
-            <a href="${safeWa}" target="_blank" rel="noopener noreferrer" class="btn btn-primary full">
-              Pesan Paket 365 Hari
-            </a>
-          </article>
-        </div>
-      </section>
-
-      <section id="kontak" class="contact-box">
-        <div>
-          <h2>Butuh Bantuan atau Sudah Punya Kode Lisensi?</h2>
-          <p>
-            Masukkan URL server aplikasi ReelsCutter Anda untuk memverifikasi kode lisensi atau hubungi
-            kami melalui WhatsApp, TikTok, dan portal resmi limopancer.com.
+    <main class="container page-main">
+      <!-- LOGIN CARD -->
+      <section id="auth-section" class="auth-wrap">
+        <div class="card auth-card">
+          <p class="eyebrow">Panel Admin · limopancer.com/reels/</p>
+          <h1 id="auth-heading">Masuk Panel Admin Sewa Lisensi</h1>
+          <p id="auth-desc" class="muted">
+            Hubungkan ke URL Server Aplikasi ReelsCutter Anda lalu masukkan password admin untuk mengelola kunci lisensi (1 User 1 Key).
           </p>
+
+          <form id="auth-form" class="stack-form">
+            <div class="field">
+              <label for="api-base-url">URL Server Aplikasi ReelsCutter (HTTPS)</label>
+              <input
+                id="api-base-url"
+                type="url"
+                required
+                placeholder="https://app.limopancer.com"
+              />
+            </div>
+
+            <div class="field">
+              <label id="passcode-label" for="admin-passcode">Password Admin</label>
+              <input
+                id="admin-passcode"
+                type="password"
+                required
+                placeholder="Minimal 6 karakter"
+              />
+            </div>
+
+            <div id="auth-error" class="alert alert-error hidden"></div>
+
+            <button id="btn-login-submit" type="submit" class="btn btn-dark full">
+              Masuk Panel Admin
+            </button>
+          </form>
         </div>
-        <form id="verify-form" class="verify-form">
-          <input
-            id="server-url"
-            type="url"
-            placeholder="URL Server App (misal: https://app.limopancer.com)"
-            required
-          />
-          <input
-            id="license-code"
-            type="text"
-            placeholder="Kode Lisensi (RC-XXXX-XXXX-XXXX)"
-            required
-          />
-          <button type="submit" class="btn btn-primary">Cek / Hubungkan Server</button>
-          <p id="verify-status" class="status-text"></p>
-        </form>
+      </section>
+
+      <!-- DASHBOARD -->
+      <section id="dashboard-section" class="dashboard hidden">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Kunci</div>
+            <div id="kpi-total" class="kpi-value">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Lisensi Aktif</div>
+            <div id="kpi-active" class="kpi-value text-green">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Perangkat Terikat</div>
+            <div id="kpi-bound" class="kpi-value text-blue">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Video Hari Ini</div>
+            <div id="kpi-jobs" class="kpi-value">0</div>
+          </div>
+        </div>
+
+        <div id="banner-msg" class="alert alert-success hidden"></div>
+
+        <div class="tabs">
+          <button type="button" class="tab-btn active" data-tab="licenses">Kelola Lisensi (1 Key)</button>
+          <button type="button" class="tab-btn" data-tab="settings">Kontak &amp; Integrasi API</button>
+          <button type="button" class="tab-btn" data-tab="packages">Unduh ZIP App &amp; APK</button>
+        </div>
+
+        <!-- TAB: LICENSES -->
+        <div id="tab-licenses" class="tab-panel">
+          <div class="grid-main">
+            <form id="create-license-form" class="card stack-form">
+              <h2>Terbitkan Kunci Lisensi Baru</h2>
+              <div class="field">
+                <label for="cust-name">Nama Penyewa</label>
+                <input id="cust-name" type="text" required placeholder="Contoh: Budi Santoso" />
+              </div>
+              <div class="field">
+                <label for="cust-contact">WhatsApp / Email Penyewa</label>
+                <input id="cust-contact" type="text" placeholder="0812xxxx / email" />
+              </div>
+              <div class="field">
+                <label for="plan-select">Paket Sewa</label>
+                <select id="plan-select">
+                  <option value="trial">Trial (1 Hari)</option>
+                  <option value="weekly">Mingguan (7 Hari)</option>
+                  <option value="monthly" selected>Bulanan (30 Hari)</option>
+                  <option value="yearly">Tahunan (365 Hari)</option>
+                  <option value="custom">Custom Hari</option>
+                </select>
+              </div>
+              <div class="grid-3">
+                <div class="field">
+                  <label for="dur-days">Durasi (Hr)</label>
+                  <input id="dur-days" type="number" min="1" max="3650" value="30" />
+                </div>
+                <div class="field">
+                  <label for="daily-limit">Kuota/Hr</label>
+                  <input id="daily-limit" type="number" min="0" max="1000" value="20" />
+                </div>
+                <div class="field">
+                  <label for="batch-count">Jumlah</label>
+                  <input id="batch-count" type="number" min="1" max="20" value="1" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="lic-notes">Catatan (Opsional)</label>
+                <input id="lic-notes" type="text" placeholder="Transfer BCA / Order #101" />
+              </div>
+              <button type="submit" class="btn btn-primary full">Buat Kunci Lisensi</button>
+            </form>
+
+            <div class="card table-card">
+              <div class="table-toolbar">
+                <div class="filter-pills">
+                  <button type="button" class="pill active" data-status="all">Semua</button>
+                  <button type="button" class="pill" data-status="active">Aktif</button>
+                  <button type="button" class="pill" data-status="expired">Habis</button>
+                  <button type="button" class="pill" data-status="suspended">Ditangguhkan</button>
+                </div>
+                <input id="search-input" type="search" placeholder="Cari key / nama / perangkat..." />
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Kunci &amp; Penyewa</th>
+                      <th>Masa Sewa</th>
+                      <th>Perangkat (1 Key)</th>
+                      <th>Kuota</th>
+                      <th>Status</th>
+                      <th class="right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="licenses-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: SETTINGS & API -->
+        <div id="tab-settings" class="tab-panel hidden">
+          <div class="grid-2">
+            <form id="settings-form" class="card stack-form">
+              <h2>Pengaturan Kontak &amp; Koneksi Server</h2>
+              <div class="field">
+                <label for="int-mode">Mode Verifikasi Lisensi</label>
+                <select id="int-mode">
+                  <option value="local">Mode Server Lokal (Mandiri)</option>
+                  <option value="remote">Mode Pusat (Remote API)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="remote-verify-url">Endpoint Verifikasi Pusat (HTTPS)</label>
+                <input id="remote-verify-url" type="url" placeholder="https://limopancer.com/reels/api/integration/licenses/verify" />
+              </div>
+              <div class="field">
+                <label for="webhook-url">Webhook Notifikasi (Opsional, HTTPS)</label>
+                <input id="webhook-url" type="url" placeholder="https://limopancer.com/reels/api/webhook" />
+              </div>
+              <div class="field">
+                <label for="set-wa">Nomor / Link WhatsApp Admin</label>
+                <input id="set-wa" type="text" value="${defaultWa}" placeholder="6281234567890" />
+              </div>
+              <div class="field">
+                <label for="set-tiktok">Username / Link TikTok Admin</label>
+                <input id="set-tiktok" type="text" value="${defaultTiktok}" placeholder="@limopancer" />
+              </div>
+              <div class="field">
+                <label for="set-portal">Website Utama</label>
+                <input id="set-portal" type="url" value="${defaultSite}" placeholder="https://limopancer.com" />
+              </div>
+              <div class="field">
+                <label for="set-announcement">Pengumuman ke User (Kosongkan untuk sembunyikan)</label>
+                <textarea id="set-announcement" rows="3" maxlength="400" placeholder="Tulis pengumuman untuk user aplikasi..."></textarea>
+              </div>
+              <button type="submit" class="btn btn-dark full">Simpan Pengaturan</button>
+            </form>
+
+            <div class="card stack-form">
+              <h2>API Key Integrasi (X-Integration-Key)</h2>
+              <p class="muted">
+                Gunakan header <code>X-Integration-Key</code> untuk menerbitkan atau memverifikasi lisensi otomatis dari sistem order Anda.
+              </p>
+              <div class="code-box" id="int-key-preview">LP-INT-••••</div>
+              <button id="btn-regen-key" type="button" class="btn btn-outline">Buat Ulang Key Integrasi</button>
+              <div class="endpoint-list">
+                <div><code>POST /api/integration/licenses/issue</code> — Terbitkan lisensi otomatis</div>
+                <div><code>POST /api/integration/licenses/verify</code> — Verifikasi 1 User 1 Key</div>
+                <div><code>POST /api/integration/licenses/action</code> — Extend / Reset HP / Suspend</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: EXPORT ZIPS -->
+        <div id="tab-packages" class="tab-panel hidden">
+          <div class="grid-2">
+            <div class="card stack-form">
+              <h2>1. Paket Hosting Aplikasi User (Full-Stack)</h2>
+              <p class="muted">
+                Berisi aplikasi user yang bersih (hanya form Kode Lisensi), compiled CSS, PWA, dan server Express + FFmpeg.
+              </p>
+              <button type="button" class="btn btn-dark full" data-export="hosting">
+                Unduh ReelsCutter-Hosting-FullStack.zip
+              </button>
+            </div>
+            <div class="card stack-form">
+              <h2>2. Paket GitHub → Build Android APK</h2>
+              <p class="muted">
+                Upload ke GitHub dan jalankan GitHub Actions untuk menghasilkan file Android APK aplikasi user.
+              </p>
+              <button type="button" class="btn btn-primary full" data-export="github-apk">
+                Unduh ReelsCutter-GitHub-APK.zip
+              </button>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
-
-    <footer class="footer">
-      <div class="container footer-inner">
-        <span>ReelsCutter · Powered by limopancer.com</span>
-        <div class="footer-links">
-          <a href="${safeWa}" target="_blank" rel="noopener noreferrer">WhatsApp</a>
-          <a href="${safeTiktok}" target="_blank" rel="noopener noreferrer">TikTok</a>
-          <a href="${safePortal}" target="_blank" rel="noopener noreferrer">limopancer.com/reels/</a>
-        </div>
-      </div>
-    </footer>
 
     <script src="./app.js"></script>
   </body>
 </html>
 `;
 
-  const css = `/* ReelsCutter Portal Stylesheet — Powered by limopancer.com */
+  const css = `/* Panel Admin ReelsCutter — limopancer.com/reels/ */
 :root {
   --bg: #f8fafc;
   --surface: #ffffff;
@@ -221,8 +346,8 @@ function buildStandalonePortalFiles(): {
   --border: #e2e8f0;
   --blue: #2563eb;
   --blue-dark: #1d4ed8;
-  --wa: #059669;
-  --wa-dark: #047857;
+  --green: #059669;
+  --red: #dc2626;
 }
 
 * {
@@ -235,22 +360,22 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--ink);
-  line-height: 1.6;
+  line-height: 1.5;
+  font-size: 14px;
 }
 
-a {
-  color: inherit;
-  text-decoration: none;
+.hidden {
+  display: none !important;
 }
 
 .container {
-  max-width: 1120px;
+  max-width: 1280px;
   margin: 0 auto;
   padding: 0 24px;
 }
 
 .topbar {
-  background: rgba(255, 255, 255, 0.96);
+  background: #ffffff;
   border-bottom: 1px solid var(--border);
   position: sticky;
   top: 0;
@@ -262,84 +387,199 @@ a {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: 16px;
 }
 
 .brand {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 800;
   letter-spacing: -0.02em;
 }
 
-.nav-links {
-  display: flex;
-  gap: 24px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--muted);
+.subbrand {
+  margin-left: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--blue);
 }
 
-.nav-links a:hover {
-  color: var(--ink);
+.topbar-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .page-main {
-  padding: 48px 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 48px;
+  padding: 32px 24px;
 }
 
-.hero {
+.auth-wrap {
+  max-width: 460px;
+  margin: 40px auto;
+}
+
+.card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 40px;
+  border-radius: 14px;
+  padding: 24px;
 }
 
 .eyebrow {
   font-size: 12px;
   font-weight: 700;
   color: var(--blue);
-  margin-bottom: 10px;
+  margin-bottom: 6px;
 }
 
-.hero h1 {
-  font-size: clamp(24px, 4vw, 36px);
-  line-height: 1.2;
-  max-width: 720px;
-  margin-bottom: 14px;
+h1 {
+  font-size: 20px;
+  font-weight: 800;
+  margin-bottom: 6px;
 }
 
-.lead {
+h2 {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.muted {
   color: var(--muted);
-  font-size: 15px;
-  max-width: 680px;
-  margin-bottom: 24px;
+  font-size: 12px;
 }
 
-.cta-row {
+.stack-form {
   display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 5px;
+  color: #334155;
+}
+
+.field input,
+.field select,
+.field textarea,
+.table-toolbar input {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  font-size: 13px;
+  font-family: inherit;
+  background: #ffffff;
+  color: var(--ink);
+}
+
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  outline: 2px solid rgba(37, 99, 235, 0.2);
+  border-color: var(--blue);
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 24px;
+}
+
+.grid-main {
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  margin-bottom: 24px;
+  overflow: hidden;
+}
+
+.kpi-card {
+  padding: 18px 20px;
+  border-right: 1px solid var(--border);
+}
+
+.kpi-card:last-child {
+  border-right: none;
+}
+
+.kpi-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.kpi-value {
+  font-size: 24px;
+  font-weight: 800;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.text-green {
+  color: var(--green);
+}
+
+.text-blue {
+  color: var(--blue);
+}
+
+.tabs {
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 4px;
+  padding: 4px;
+  background: #e2e8f0;
+  border-radius: 10px;
+  margin-bottom: 20px;
+}
+
+.tab-btn {
+  border: none;
+  background: transparent;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  background: #ffffff;
+  color: var(--ink);
 }
 
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 10px 18px;
-  border-radius: 10px;
-  font-size: 13px;
+  padding: 9px 14px;
+  border-radius: 8px;
+  font-size: 12px;
   font-weight: 600;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
 .btn.full {
   width: 100%;
-  margin-top: 18px;
 }
 
 .btn-primary {
@@ -351,21 +591,12 @@ a {
   background: var(--blue-dark);
 }
 
-.btn-wa {
-  background: var(--wa);
+.btn-dark {
+  background: var(--ink);
   color: #ffffff;
 }
 
-.btn-wa:hover {
-  background: var(--wa-dark);
-}
-
-.btn-tiktok {
-  background: #0f172a;
-  color: #ffffff;
-}
-
-.btn-tiktok:hover {
+.btn-dark:hover {
   background: #1e293b;
 }
 
@@ -375,178 +606,516 @@ a {
   color: var(--ink);
 }
 
-.btn-outline:hover {
+.btn-danger-outline {
+  background: #ffffff;
+  border-color: #fecaca;
+  color: var(--red);
+}
+
+.alert {
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 12px;
+  margin-bottom: 16px;
+}
+
+.alert-error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+}
+
+.alert-success {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+
+.table-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.table-toolbar {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.table-toolbar input {
+  max-width: 240px;
+}
+
+.filter-pills {
+  display: flex;
+  gap: 4px;
   background: #f1f5f9;
+  padding: 3px;
+  border-radius: 8px;
 }
 
-.grid-4 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 18px;
+.pill {
+  border: none;
+  background: transparent;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
 }
 
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 20px;
+.pill.active {
+  background: #ffffff;
+  color: var(--ink);
 }
 
-.card,
-.price-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 24px;
+.table-wrap {
+  overflow-x: auto;
 }
 
-.card h3 {
-  font-size: 15px;
-  margin-bottom: 8px;
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
 }
 
-.card p {
-  font-size: 13px;
+th {
+  background: #f8fafc;
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
   color: var(--muted);
 }
 
-.pricing-section h2 {
-  font-size: 22px;
-  margin-bottom: 18px;
+td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
 }
 
-.price-card.featured {
-  border-color: var(--blue);
-  box-shadow: 0 10px 24px -12px rgba(37, 99, 235, 0.28);
+.right {
+  text-align: right;
 }
 
-.plan-name {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--blue);
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.plan-days {
-  font-size: 24px;
-  font-weight: 800;
-  margin: 6px 0 14px;
+.mini-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  cursor: pointer;
+  margin-left: 4px;
 }
 
-.price-card ul {
-  list-style: none;
+.mini-btn.blue {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.mini-btn.red {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.code-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  word-break: break-all;
+  font-size: 12px;
+}
+
+.endpoint-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.price-card li::before {
-  content: "✓ ";
-  color: var(--wa);
-  font-weight: 700;
-}
-
-.contact-box {
-  background: #0f172a;
-  color: #ffffff;
-  border-radius: 16px;
-  padding: 32px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 24px;
-  align-items: center;
-}
-
-.contact-box p {
-  font-size: 13px;
-  color: #cbd5e1;
-  margin-top: 8px;
-}
-
-.verify-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.verify-form input {
-  width: 100%;
-  padding: 10px 14px;
-  border-radius: 8px;
-  border: 1px solid #334155;
-  background: #1e293b;
-  color: #ffffff;
-  font-size: 13px;
-}
-
-.status-text {
   font-size: 12px;
-  color: #93c5fd;
-  min-height: 18px;
-}
-
-.footer {
-  border-top: 1px solid var(--border);
-  background: #ffffff;
-  padding: 20px 0;
-  font-size: 13px;
   color: var(--muted);
 }
 
-.footer-inner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.footer-links {
-  display: flex;
-  gap: 16px;
-  font-weight: 600;
-}
-
-@media (max-width: 720px) {
-  .nav-links {
-    display: none;
-  }
-  .hero {
-    padding: 24px;
+@media (max-width: 960px) {
+  .grid-main {
+    grid-template-columns: 1fr;
   }
 }
 `;
 
-  const js = `document.getElementById('verify-form')?.addEventListener('submit', async function (e) {
-  e.preventDefault();
-  var serverInput = document.getElementById('server-url');
-  var codeInput = document.getElementById('license-code');
-  var statusEl = document.getElementById('verify-status');
-  if (!serverInput || !codeInput || !statusEl) return;
+  const js = `(function () {
+  var state = {
+    baseUrl: '',
+    token: '',
+    needsSetup: false,
+    licenses: [],
+    statusFilter: 'all',
+    searchQuery: ''
+  };
 
-  var baseUrl = serverInput.value.trim().replace(/\\/$/, '');
-  var key = codeInput.value.trim().toUpperCase();
-  statusEl.textContent = 'Menghubungi server...';
-
-  try {
-    var resp = await fetch(baseUrl + '/api/license/public-info');
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    statusEl.textContent =
-      'Server aktif! Silakan buka ' + baseUrl + ' dan masukkan kode ' + key + '.';
-  } catch (err) {
-    statusEl.textContent = 'Tidak dapat terhubung ke server aplikasi. Pastikan URL HTTPS aktif.';
+  function el(id) {
+    return document.getElementById(id);
   }
-});
+
+  function showBanner(msg) {
+    var b = el('banner-msg');
+    if (!b) return;
+    b.textContent = msg;
+    b.classList.remove('hidden');
+  }
+
+  function apiFetch(path, options) {
+    var opts = options || {};
+    var headers = Object.assign({}, opts.headers || {});
+    if (state.token) {
+      headers['Authorization'] = 'Bearer ' + state.token;
+    }
+    return fetch(state.baseUrl + path, Object.assign({}, opts, { headers: headers }));
+  }
+
+  async function checkServerAuthStatus() {
+    var inputUrl = (el('api-base-url').value || '').trim().replace(/\\/$/, '');
+    if (!inputUrl) return;
+    state.baseUrl = inputUrl;
+    try {
+      var resp = await fetch(state.baseUrl + '/api/admin/auth-status');
+      if (resp.ok) {
+        var data = await resp.json();
+        state.needsSetup = Boolean(data.needsSetup);
+        el('auth-heading').textContent = state.needsSetup
+          ? 'Atur Password Admin Pertama Kali'
+          : 'Masuk Panel Admin Sewa Lisensi';
+        el('passcode-label').textContent = state.needsSetup
+          ? 'Buat Password Admin Baru'
+          : 'Password Admin';
+        el('btn-login-submit').textContent = state.needsSetup
+          ? 'Simpan Password & Masuk Panel'
+          : 'Masuk Panel Admin';
+      }
+    } catch (_) {
+      // ignore until submit
+    }
+  }
+
+  async function loadOverview() {
+    var resp = await apiFetch('/api/admin/overview');
+    if (resp.status === 401) {
+      logoutAdmin();
+      return;
+    }
+    if (!resp.ok) return;
+    var data = await resp.json();
+    el('kpi-total').textContent = String(data.stats.totalLicenses || 0);
+    el('kpi-active').textContent = String(data.stats.activeLicenses || 0);
+    el('kpi-bound').textContent = String(data.stats.boundDevices || 0);
+    el('kpi-jobs').textContent = String(data.stats.jobsToday || 0);
+    state.licenses = Array.isArray(data.licenses) ? data.licenses : [];
+    renderLicenses();
+
+    if (data.integration) {
+      el('int-mode').value = data.integration.mode || 'local';
+      el('remote-verify-url').value = data.integration.remoteVerifyUrl || '';
+      el('webhook-url').value = data.integration.webhookCallbackUrl || '';
+      el('set-wa').value = data.integration.contactWhatsapp || '';
+      el('set-tiktok').value = data.integration.contactTiktok || '';
+      el('set-portal').value = data.integration.portalUrl || 'https://limopancer.com';
+      el('set-announcement').value = data.integration.announcement || '';
+      el('int-key-preview').textContent = data.integration.integrationKeyPreview || 'LP-INT-••••';
+    }
+  }
+
+  function renderLicenses() {
+    var tbody = el('licenses-tbody');
+    tbody.textContent = '';
+    var q = state.searchQuery.trim().toLowerCase();
+    var filtered = state.licenses.filter(function (lic) {
+      if (state.statusFilter !== 'all' && lic.status !== state.statusFilter) return false;
+      if (!q) return true;
+      return (
+        lic.key.toLowerCase().includes(q) ||
+        lic.customerName.toLowerCase().includes(q) ||
+        (lic.customerContact || '').toLowerCase().includes(q) ||
+        (lic.boundDeviceLabel || '').toLowerCase().includes(q)
+      );
+    });
+
+    if (!filtered.length) {
+      var emptyTr = document.createElement('tr');
+      var emptyTd = document.createElement('td');
+      emptyTd.colSpan = 6;
+      emptyTd.textContent = 'Belum ada lisensi yang sesuai.';
+      emptyTd.style.textAlign = 'center';
+      emptyTd.style.color = '#64748b';
+      emptyTr.appendChild(emptyTd);
+      tbody.appendChild(emptyTr);
+      return;
+    }
+
+    filtered.forEach(function (lic) {
+      var tr = document.createElement('tr');
+
+      var tdKey = document.createElement('td');
+      var keyLine = document.createElement('div');
+      keyLine.className = 'mono';
+      keyLine.style.fontWeight = '700';
+      keyLine.textContent = lic.key;
+      var custLine = document.createElement('div');
+      custLine.textContent = lic.customerName + (lic.customerContact ? ' · ' + lic.customerContact : '');
+      tdKey.appendChild(keyLine);
+      tdKey.appendChild(custLine);
+
+      var tdDur = document.createElement('td');
+      tdDur.textContent = lic.expiresAt
+        ? 's/d ' + new Date(lic.expiresAt).toLocaleDateString('id-ID')
+        : lic.durationDays + ' hari';
+
+      var tdDev = document.createElement('td');
+      tdDev.textContent = lic.boundDeviceId ? (lic.boundDeviceLabel || 'Terkunci 1 Perangkat') : 'Belum terikat';
+
+      var tdQuota = document.createElement('td');
+      tdQuota.className = 'mono';
+      tdQuota.textContent = String(lic.usageCountToday || 0) + '/' + (lic.dailyLimit === 0 ? '∞' : lic.dailyLimit);
+
+      var tdStatus = document.createElement('td');
+      tdStatus.textContent = lic.status;
+
+      var tdAct = document.createElement('td');
+      tdAct.className = 'right';
+
+      function makeBtn(label, cls, fn) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'mini-btn ' + cls;
+        b.textContent = label;
+        b.addEventListener('click', fn);
+        return b;
+      }
+
+      tdAct.appendChild(makeBtn('Salin Key', '', function () {
+        if (navigator.clipboard) navigator.clipboard.writeText(lic.key);
+        showBanner('Kode lisensi ' + lic.key + ' disalin.');
+      }));
+      tdAct.appendChild(makeBtn('+30h', '', function () {
+        licenseAction(lic.id, 'extend', 30);
+      }));
+      if (lic.boundDeviceId) {
+        tdAct.appendChild(makeBtn('Reset HP', 'blue', function () {
+          licenseAction(lic.id, 'reset-device');
+        }));
+      }
+      tdAct.appendChild(
+        makeBtn(lic.status === 'active' ? 'Bekukan' : 'Aktifkan', '', function () {
+          licenseAction(lic.id, lic.status === 'active' ? 'suspend' : 'activate');
+        })
+      );
+      tdAct.appendChild(makeBtn('Hapus', 'red', function () {
+        deleteLicense(lic.id);
+      }));
+
+      tr.appendChild(tdKey);
+      tr.appendChild(tdDur);
+      tr.appendChild(tdDev);
+      tr.appendChild(tdQuota);
+      tr.appendChild(tdStatus);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function licenseAction(id, type, extraDays) {
+    var resp = await apiFetch('/api/admin/licenses/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: type, extraDays: extraDays })
+    });
+    if (resp.ok) {
+      showBanner('Status lisensi berhasil diperbarui.');
+      await loadOverview();
+    }
+  }
+
+  async function deleteLicense(id) {
+    var resp = await apiFetch('/api/admin/licenses/' + encodeURIComponent(id), {
+      method: 'DELETE'
+    });
+    if (resp.ok) {
+      showBanner('Lisensi dihapus.');
+      await loadOverview();
+    }
+  }
+
+  function logoutAdmin() {
+    state.token = '';
+    el('dashboard-section').classList.add('hidden');
+    el('topbar-actions').classList.add('hidden');
+    el('auth-section').classList.remove('hidden');
+  }
+
+  el('api-base-url').addEventListener('blur', checkServerAuthStatus);
+
+  el('auth-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    el('auth-error').classList.add('hidden');
+    await checkServerAuthStatus();
+    var passcode = el('admin-passcode').value.trim();
+    var endpoint = state.needsSetup ? '/api/admin/claim-setup' : '/api/admin/login';
+    try {
+      var resp = await fetch(state.baseUrl + endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcode })
+      });
+      var data = await resp.json();
+      if (!resp.ok || !data.token) {
+        el('auth-error').textContent = data.error || 'Login admin gagal.';
+        el('auth-error').classList.remove('hidden');
+        return;
+      }
+      state.token = data.token;
+      el('admin-passcode').value = '';
+      el('auth-section').classList.add('hidden');
+      el('dashboard-section').classList.remove('hidden');
+      el('topbar-actions').classList.remove('hidden');
+      await loadOverview();
+    } catch (_) {
+      el('auth-error').textContent = 'Gagal terhubung ke server. Pastikan URL HTTPS benar dan aktif.';
+      el('auth-error').classList.remove('hidden');
+    }
+  });
+
+  el('btn-refresh').addEventListener('click', loadOverview);
+  el('btn-logout').addEventListener('click', logoutAdmin);
+
+  document.querySelectorAll('.tab-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = btn.getAttribute('data-tab');
+      document.querySelectorAll('.tab-btn').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      el('tab-licenses').classList.toggle('hidden', target !== 'licenses');
+      el('tab-settings').classList.toggle('hidden', target !== 'settings');
+      el('tab-packages').classList.toggle('hidden', target !== 'packages');
+    });
+  });
+
+  document.querySelectorAll('.pill').forEach(function (pill) {
+    pill.addEventListener('click', function () {
+      state.statusFilter = pill.getAttribute('data-status') || 'all';
+      document.querySelectorAll('.pill').forEach(function (p) { p.classList.remove('active'); });
+      pill.classList.add('active');
+      renderLicenses();
+    });
+  });
+
+  el('search-input').addEventListener('input', function (e) {
+    state.searchQuery = e.target.value || '';
+    renderLicenses();
+  });
+
+  el('plan-select').addEventListener('change', function (e) {
+    var map = { trial: 1, weekly: 7, monthly: 30, yearly: 365, custom: 14 };
+    el('dur-days').value = String(map[e.target.value] || 30);
+  });
+
+  el('create-license-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var resp = await apiFetch('/api/admin/licenses', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: el('cust-name').value.trim(),
+        customerContact: el('cust-contact').value.trim(),
+        plan: el('plan-select').value,
+        durationDays: Number(el('dur-days').value),
+        dailyLimit: Number(el('daily-limit').value),
+        count: Number(el('batch-count').value),
+        notes: el('lic-notes').value.trim()
+      })
+    });
+    var data = await resp.json();
+    if (resp.ok && data.licenses && data.licenses.length) {
+      el('cust-name').value = '';
+      el('cust-contact').value = '';
+      el('lic-notes').value = '';
+      showBanner('Berhasil terbitkan lisensi: ' + data.licenses[0].key);
+      await loadOverview();
+    }
+  });
+
+  el('settings-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var resp = await apiFetch('/api/admin/integration', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: el('int-mode').value,
+        remoteVerifyUrl: el('remote-verify-url').value.trim(),
+        webhookCallbackUrl: el('webhook-url').value.trim(),
+        contactWhatsapp: el('set-wa').value.trim(),
+        contactTiktok: el('set-tiktok').value.trim(),
+        portalUrl: el('set-portal').value.trim(),
+        announcement: el('set-announcement').value.trim()
+      })
+    });
+    if (resp.ok) {
+      showBanner('Pengaturan kontak & integrasi disimpan.');
+      await loadOverview();
+    }
+  });
+
+  el('btn-regen-key').addEventListener('click', async function () {
+    var resp = await apiFetch('/api/admin/integration', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ regenerateKey: true })
+    });
+    var data = await resp.json();
+    if (resp.ok && data.newlyGeneratedKey) {
+      el('int-key-preview').textContent = data.newlyGeneratedKey;
+      showBanner('Key integrasi baru dibuat: ' + data.newlyGeneratedKey);
+    }
+  });
+
+  document.querySelectorAll('[data-export]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      var target = btn.getAttribute('data-export');
+      var resp = await apiFetch('/api/admin/export-package?target=' + encodeURIComponent(target));
+      if (!resp.ok) return;
+      var blob = await resp.blob();
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = target === 'github-apk' ? 'ReelsCutter-GitHub-APK.zip' : 'ReelsCutter-Hosting-FullStack.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+    });
+  });
+})();
 `;
 
-  const readme = `PANDUAN UPLOAD PORTAL LIMOPANCER.COM/REELS/ (HTML + CSS)
+  const readme = `PANDUAN UPLOAD PANEL ADMIN KE LIMOPANCER.COM/REELS/
 ======================================================
-1. Ekstrak file ZIP ini ke folder public_html/reels/ pada hosting cPanel/DirectAdmin Anda.
-2. Pastikan file berikut berada sejajar di folder /reels/:
+1. Ekstrak seluruh isi file ZIP ini ke folder public_html/reels/ pada hosting Anda.
+2. Pastikan ketiga file berada sejajar di folder /reels/:
    - index.html
-   - style.css  (Stylesheet lengkap untuk tampilan web portal)
+   - style.css
    - app.js
-3. Buka https://limopancer.com/reels/ di browser — halaman sewa lisensi WhatsApp, TikTok, dan portal siap digunakan.
+3. Buka https://limopancer.com/reels/ di browser Anda.
+4. Masukkan URL Server Aplikasi ReelsCutter Anda (backend Node.js yang sudah di-hosting)
+   dan login dengan Password Admin.
+5. Dari limopancer.com/reels/, Anda dapat menerbitkan kode lisensi 1 User 1 Key,
+   reset perangkat penyewa, mengatur WA/TikTok, serta mengunduh ZIP Hosting & GitHub APK.
 `;
 
   return { html, css, js, readme };
@@ -565,7 +1134,7 @@ export async function streamExportZipPackage(
   const filenameMap: Record<ExportPackageTarget, string> = {
     hosting: 'ReelsCutter-Hosting-FullStack.zip',
     'github-apk': 'ReelsCutter-GitHub-APK.zip',
-    portal: 'Portal-Limopancer-Reels-HTML-CSS.zip',
+    portal: 'AdminPanel-Limopancer-Reels-HTML-CSS.zip',
   };
 
   res.setHeader('Content-Type', 'application/zip');
@@ -580,11 +1149,11 @@ export async function streamExportZipPackage(
   archive.pipe(res);
 
   if (target === 'portal') {
-    const portal = buildStandalonePortalFiles();
-    archive.append(portal.html, { name: 'index.html' });
-    archive.append(portal.css, { name: 'style.css' });
-    archive.append(portal.js, { name: 'app.js' });
-    archive.append(portal.readme, { name: 'README-PORTAL.txt' });
+    const adminPortal = buildStandaloneAdminReelsFiles();
+    archive.append(adminPortal.html, { name: 'index.html' });
+    archive.append(adminPortal.css, { name: 'style.css' });
+    archive.append(adminPortal.js, { name: 'app.js' });
+    archive.append(adminPortal.readme, { name: 'README-ADMIN-REELS.txt' });
     await archive.finalize();
     return;
   }
@@ -622,7 +1191,7 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
 2. Pastikan Node.js v20+ dan FFmpeg (ffmpeg & ffprobe) sudah terpasang di server.
    - Ubuntu/Debian: sudo apt update && sudo apt install -y ffmpeg
 3. Jalankan instalasi dependensi:
-   npm install --omit=dev
+   npm install --omit=dev --legacy-peer-deps
 4. Atur Environment Variables (atau salin .env.example ke .env):
    - NODE_ENV=production
    - ADMIN_PASSCODE=password_admin_anda
@@ -630,6 +1199,7 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
 5. Jalankan aplikasi:
    npm start
    (Server berjalan di port 3000; arahkan Nginx/Apache/cPanel Proxy ke http://127.0.0.1:3000)
+   Catatan: Panel Admin dapat diakses terpisah melalui URL /admin atau upload paket AdminPanel ke limopancer.com/reels/.
 `;
     archive.append(hostingReadme, { name: 'README-HOSTING.txt' });
   } else {
@@ -646,13 +1216,19 @@ konfigurasi Capacitor (capacitor.config.json), dan GitHub Actions (.github/workf
 
 LANGKAH MENJADI APK:
 1. Buat repository baru di GitHub.com (Public atau Private).
-2. Ekstrak file ZIP ini di komputer/HP Anda, lalu upload semua isinya ke repository GitHub
-   (termasuk folder tersembunyi .github/workflows/build-apk.yml).
-3. Masuk ke tab "Actions" di repository GitHub Anda.
+2. Ekstrak file ZIP ini di komputer/HP Anda, lalu upload semua isinya ke repository GitHub.
+   CATATAN PENTING JIKA FOLDER ".github" TIDAK BISA DI-UPLOAD LEWAT WEB GITHUB:
+   - Upload semua file/folder lain selain ".github" terlebih dahulu, lalu Commit.
+   - Setelah itu di halaman repository GitHub klik "Add file" -> "Create new file".
+   - Di kotak nama file, ketik persis: .github/workflows/build-apk.yml
+   - Buka file build-apk.yml dari hasil ekstrak ZIP dengan Notepad, salin semua isinya,
+     tempel ke GitHub, lalu klik "Commit changes".
+3. Masuk ke tab "Actions" di repository GitHub Anda (bukan tab Pull requests).
    - Workflow "Build ReelsCutter Android APK" akan berjalan otomatis saat push,
      atau klik "Run workflow" lalu isi "server_url" dengan URL hosting backend Anda
-     (misal: https://reels.limopancer.com).
-4. Tunggu ±3 menit hingga selesai, lalu unduh file "ReelsCutter-Android-APK" di bagian Artifacts.
+     (misal: https://app.limopancer.com).
+4. Tunggu ±3-5 menit hingga selesai (centang hijau), lalu unduh file "ReelsCutter-Android-APK"
+   di bagian Artifacts.
 5. Ekstrak ZIP artifact tersebut untuk mendapatkan file app-debug.apk siap pasang di Android.
 `;
     archive.append(apkReadme, { name: 'README-GITHUB-APK.txt' });

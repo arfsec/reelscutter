@@ -1,3 +1,5 @@
+const DEVICE_ID_STORAGE_KEY = 'rc_device_id_v1';
+
 export async function getDeviceIdentity(): Promise<{
   deviceId: string;
   deviceLabel: string;
@@ -17,35 +19,49 @@ export async function getDeviceIdentity(): Promise<{
   else if (/Linux/i.test(ua)) os = 'Linux';
 
   const deviceLabel = `${browser} · ${os}`;
+
+  try {
+    const cached = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (cached && cached.startsWith('dev_') && cached.length >= 12) {
+      return { deviceId: cached, deviceLabel };
+    }
+  } catch {
+    // ignore storage restriction
+  }
+
+  const w = Number(window.screen?.width || 0);
+  const h = Number(window.screen?.height || 0);
   const rawFingerprint = [
     ua,
     navigator.language || 'id',
-    String(window.screen?.width || 0),
-    String(window.screen?.height || 0),
+    String(Math.min(w, h)),
+    String(Math.max(w, h)),
     String(navigator.hardwareConcurrency || 0),
     Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   ].join('|');
 
+  let deviceId = '';
   if (window.crypto?.subtle) {
     const encoded = new TextEncoder().encode(rawFingerprint);
     const digest = await window.crypto.subtle.digest('SHA-256', encoded);
     const hex = Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
-    return {
-      deviceId: `dev_${hex.slice(0, 32)}`,
-      deviceLabel,
-    };
+    deviceId = `dev_${hex.slice(0, 32)}`;
+  } else {
+    let hash = 2166136261;
+    for (let i = 0; i < rawFingerprint.length; i++) {
+      hash ^= rawFingerprint.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    deviceId = `dev_${(hash >>> 0).toString(16).padStart(12, '0')}`;
   }
 
-  // Fallback deterministic hash if subtle crypto unavailable
-  let hash = 2166136261;
-  for (let i = 0; i < rawFingerprint.length; i++) {
-    hash ^= rawFingerprint.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+  try {
+    localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId);
+  } catch {
+    // ignore storage restriction
   }
-  return {
-    deviceId: `dev_${(hash >>> 0).toString(16).padStart(12, '0')}`,
-    deviceLabel,
-  };
+
+  return { deviceId, deviceLabel };
 }

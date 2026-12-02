@@ -4,10 +4,13 @@ function pickSupportedVideoMime(): { mimeType: string; ext: 'mp4' | 'webm' } {
   if (typeof MediaRecorder === 'undefined') {
     return { mimeType: 'video/webm', ext: 'webm' };
   }
+  // Prefer explicit audio+video codec combinations first so audio tracks are never dropped by container defaults
   const candidates: Array<{ mimeType: string; ext: 'mp4' | 'webm' }> = [
     { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
-    { mimeType: 'video/mp4', ext: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
     { mimeType: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+    { mimeType: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+    { mimeType: 'video/mp4', ext: 'mp4' },
     { mimeType: 'video/webm', ext: 'webm' },
   ];
   for (const item of candidates) {
@@ -16,6 +19,39 @@ function pickSupportedVideoMime(): { mimeType: string; ext: 'mp4' | 'webm' } {
     }
   }
   return { mimeType: 'video/webm', ext: 'webm' };
+}
+
+function createMediaRecorderSafe(
+  stream: MediaStream,
+  preferredMime: string
+): { recorder: MediaRecorder; mimeType: string; ext: 'mp4' | 'webm' } {
+  const candidates = [
+    preferredMime,
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+    'video/mp4',
+  ];
+  for (const mime of candidates) {
+    if (!mime) continue;
+    try {
+      const rec = new MediaRecorder(stream, { mimeType: mime });
+      const actualMime = rec.mimeType || mime;
+      return {
+        recorder: rec,
+        mimeType: actualMime,
+        ext: actualMime.includes('mp4') ? 'mp4' : 'webm',
+      };
+    } catch {
+      // try next supported container/codec
+    }
+  }
+  const fallbackRec = new MediaRecorder(stream);
+  const actualMime = fallbackRec.mimeType || 'video/webm';
+  return {
+    recorder: fallbackRec,
+    mimeType: actualMime,
+    ext: actualMime.includes('mp4') ? 'mp4' : 'webm',
+  };
 }
 
 function loadImage(file: File): Promise<HTMLImageElement | null> {
@@ -138,14 +174,53 @@ function drawOverlay(
   }
 }
 
-async function createDemoBlob(): Promise<{ file: File; duration: number; title: string }> {
+async function createDemoBlob(
+  onProgress?: (pct: number, stepLabel: string) => void
+): Promise<{ file: File; duration: number; title: string }> {
   const canvas = document.createElement('canvas');
   canvas.width = 720;
   canvas.height = 1280;
   const ctx = canvas.getContext('2d')!;
-  const { mimeType, ext } = pickSupportedVideoMime();
+  const { mimeType: preferredMime } = pickSupportedVideoMime();
   const stream = canvas.captureStream(24);
-  const recorder = new MediaRecorder(stream, { mimeType });
+
+  // Synthesize clear speech-cadence + background music audio track so demo clips always have real sound
+  let demoAudioCtx: AudioContext | null = null;
+  const oscList: OscillatorNode[] = [];
+  try {
+    const AudioCtxCtor =
+      typeof AudioContext !== 'undefined'
+        ? AudioContext
+        : (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtxCtor) {
+      demoAudioCtx = new AudioCtxCtor();
+      await demoAudioCtx.resume().catch(() => undefined);
+      const dest = demoAudioCtx.createMediaStreamDestination();
+
+      const voiceOsc = demoAudioCtx.createOscillator();
+      voiceOsc.type = 'triangle';
+      voiceOsc.frequency.value = 440;
+      const voiceGain = demoAudioCtx.createGain();
+      voiceGain.gain.value = 0.18;
+      voiceOsc.connect(voiceGain).connect(dest);
+
+      const bgBass = demoAudioCtx.createOscillator();
+      bgBass.type = 'sine';
+      bgBass.frequency.value = 90;
+      const bgGain = demoAudioCtx.createGain();
+      bgGain.gain.value = 0.08;
+      bgBass.connect(bgGain).connect(dest);
+
+      voiceOsc.start();
+      bgBass.start();
+      oscList.push(voiceOsc, bgBass);
+      dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+    }
+  } catch {
+    // ignore if audio synthesis unsupported
+  }
+
+  const { recorder, mimeType, ext } = createMediaRecorderSafe(stream, preferredMime);
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) chunks.push(e.data);
@@ -153,33 +228,57 @@ async function createDemoBlob(): Promise<{ file: File; duration: number; title: 
   recorder.start(250);
 
   const startMs = Date.now();
-  await new Promise<void>((resolve) => {
-    const draw = () => {
-      const elapsed = (Date.now() - startMs) / 1000;
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = '#2563eb';
-      ctx.fillRect(60, 480 + Math.sin(elapsed * 3) * 40, 600, 120);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 42px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('ReelsCutter Demo Video', canvas.width / 2, 540);
-      ctx.font = '500 28px monospace';
-      ctx.fillText(`${elapsed.toFixed(1)}s / 4.0s`, canvas.width / 2, 660);
-      if (elapsed >= 4) {
-        resolve();
-        return;
-      }
-      requestAnimationFrame(draw);
-    };
-    draw();
-  });
+  let lastReportAt = 0;
+  try {
+    await new Promise<void>((resolve) => {
+      const draw = () => {
+        const elapsed = (Date.now() - startMs) / 1000;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(60, 480 + Math.sin(elapsed * 3) * 40, 600, 120);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '700 42px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('ReelsCutter Demo Video', canvas.width / 2, 540);
+        ctx.font = '500 28px monospace';
+        ctx.fillText(`${elapsed.toFixed(1)}s / 4.0s`, canvas.width / 2, 660);
 
-  await new Promise<void>((resolve) => {
-    recorder.onstop = () => resolve();
-    recorder.stop();
-  });
-  stream.getTracks().forEach((t) => t.stop());
+        const now = Date.now();
+        if (onProgress && now - lastReportAt >= 250) {
+          lastReportAt = now;
+          const pct = Math.min(20, 8 + Math.round((elapsed / 4) * 12));
+          onProgress(pct, `Menyiapkan simulasi video & audio (${elapsed.toFixed(1)}d / 4.0d)...`);
+        }
+
+        if (elapsed >= 4) {
+          resolve();
+          return;
+        }
+        requestAnimationFrame(draw);
+      };
+      draw();
+    });
+
+    if (recorder.state === 'recording') {
+      await new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+        recorder.stop();
+      });
+    }
+  } finally {
+    oscList.forEach((o) => {
+      try {
+        o.stop();
+      } catch {
+        // ignore
+      }
+    });
+    stream.getTracks().forEach((t) => t.stop());
+    if (demoAudioCtx) {
+      await demoAudioCtx.close().catch(() => undefined);
+    }
+  }
 
   const blob = new Blob(chunks, { type: mimeType });
   return {
@@ -272,6 +371,7 @@ export async function runBrowserLocalVideoJob(params: {
   config: PipelineConfig;
   existingJobId?: string;
   sourceTitle?: string;
+  audioContext?: AudioContext | null;
   onJobUpdate: (job: VideoJob) => void;
 }): Promise<VideoJob> {
   const jobId = params.existingJobId || `local-${Date.now()}`;
@@ -298,11 +398,19 @@ export async function runBrowserLocalVideoJob(params: {
     params.onJobUpdate(
       makeBaseJob({
         status: 'downloading',
-        progress: 12,
-        stepLabel: 'Membuat video demo lokal di perangkat...',
+        progress: 8,
+        stepLabel: 'Menyiapkan simulasi video & audio di perangkat...',
       })
     );
-    const demo = await createDemoBlob();
+    const demo = await createDemoBlob((pct, stepLabel) => {
+      params.onJobUpdate(
+        makeBaseJob({
+          status: 'downloading',
+          progress: pct,
+          stepLabel,
+        })
+      );
+    });
     inputFile = demo.file;
     sourceTitle = demo.title;
   }
@@ -311,22 +419,56 @@ export async function runBrowserLocalVideoJob(params: {
     throw new Error('Pilih file video MP4/MOV/WebM terlebih dahulu.');
   }
 
+  params.onJobUpdate(
+    makeBaseJob({
+      status: 'analyzing',
+      progress: 14,
+      stepLabel: 'Menganalisis resolusi, durasi & trek audio video...',
+    })
+  );
+
   const videoUrl = URL.createObjectURL(inputFile);
   const logoImg =
     params.config.watermarkEnabled && params.watermarkLogoFile
       ? await loadImage(params.watermarkLogoFile)
       : null;
 
+  const AudioCtxCtor =
+    typeof AudioContext !== 'undefined'
+      ? AudioContext
+      : (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  let sharedAudioCtx: AudioContext | null = params.audioContext || null;
+
   try {
     const video = document.createElement('video');
     video.src = videoUrl;
     video.playsInline = true;
     video.preload = 'auto';
-    video.muted = true;
+    // Must stay unmuted when wired to AudioContext.createMediaElementSource (audio goes to MediaStreamDestination, not speaker)
+    video.muted = false;
+    video.volume = 1;
 
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('File video tidak dapat dibaca oleh perangkat.'));
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(readyFallback);
+        resolve();
+      };
+      const readyFallback = window.setTimeout(done, 4000);
+      video.onloadeddata = done;
+      video.onloadedmetadata = () => {
+        if (video.readyState >= 2) {
+          done();
+        }
+      };
+      video.onerror = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(readyFallback);
+        reject(new Error('File video tidak dapat dibaca oleh perangkat.'));
+      };
     });
 
     const totalDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 4;
@@ -341,7 +483,83 @@ export async function runBrowserLocalVideoJob(params: {
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d')!;
-    const { mimeType, ext } = pickSupportedVideoMime();
+    const { mimeType: preferredMime } = pickSupportedVideoMime();
+
+    // Wire Web Audio API once per HTMLVideoElement so BOTH Audio Asli & Auto Mute Backsound (vocal focus) keep clear voice audio
+    let sharedAudioDest: MediaStreamAudioDestinationNode | null = null;
+    let fallbackVideoCaptureStream = false;
+    try {
+      if (!sharedAudioCtx && AudioCtxCtor) {
+        sharedAudioCtx = new AudioCtxCtor();
+      }
+      if (sharedAudioCtx) {
+        await sharedAudioCtx.resume().catch(() => undefined);
+        const srcNode = sharedAudioCtx.createMediaElementSource(video);
+        sharedAudioDest = sharedAudioCtx.createMediaStreamDestination();
+
+        if (params.config.muteBacksound) {
+          // Attenuate bass & bright music while preserving & boosting human speech frequencies
+          const isStrict = params.config.vocalMode === 'strict';
+          const highpass = sharedAudioCtx.createBiquadFilter();
+          highpass.type = 'highpass';
+          highpass.frequency.value = isStrict ? 220 : 140;
+          highpass.Q.value = 0.7;
+
+          const lowpass = sharedAudioCtx.createBiquadFilter();
+          lowpass.type = 'lowpass';
+          lowpass.frequency.value = isStrict ? 3500 : 4400;
+          lowpass.Q.value = 0.7;
+
+          const presence = sharedAudioCtx.createBiquadFilter();
+          presence.type = 'peaking';
+          presence.frequency.value = 1600;
+          presence.Q.value = 0.9;
+          presence.gain.value = isStrict ? 5 : 3.5;
+
+          const compressor = sharedAudioCtx.createDynamicsCompressor();
+          compressor.threshold.value = -22;
+          compressor.ratio.value = 4;
+          compressor.attack.value = 0.005;
+          compressor.release.value = 0.12;
+
+          const vocalGain = sharedAudioCtx.createGain();
+          vocalGain.gain.value = 1.35;
+
+          if (isStrict) {
+            const monoMix = sharedAudioCtx.createGain();
+            monoMix.channelCount = 1;
+            monoMix.channelCountMode = 'explicit';
+            srcNode
+              .connect(monoMix)
+              .connect(highpass)
+              .connect(lowpass)
+              .connect(presence)
+              .connect(compressor)
+              .connect(vocalGain)
+              .connect(sharedAudioDest);
+          } else {
+            srcNode
+              .connect(highpass)
+              .connect(lowpass)
+              .connect(presence)
+              .connect(compressor)
+              .connect(vocalGain)
+              .connect(sharedAudioDest);
+          }
+        } else {
+          // Audio Asli: full stereo passthrough to recorded stream
+          const passthrough = sharedAudioCtx.createGain();
+          passthrough.gain.value = 1.0;
+          srcNode.connect(passthrough).connect(sharedAudioDest);
+        }
+      }
+    } catch {
+      sharedAudioDest = null;
+      const capFn = (video as unknown as { captureStream?: () => MediaStream }).captureStream;
+      if (typeof capFn === 'function') {
+        fallbackVideoCaptureStream = true;
+      }
+    }
 
     const segments: VideoSegment[] = [];
 
@@ -369,53 +587,94 @@ export async function runBrowserLocalVideoJob(params: {
         })
       );
 
-      video.currentTime = startTime;
-      await new Promise<void>((resolve) => {
-        const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
-          resolve();
-        };
-        video.addEventListener('seeked', onSeeked);
-      });
-
-      const canvasStream = canvas.captureStream(24);
-      let audioCtx: AudioContext | null = null;
-      let dest: MediaStreamAudioDestinationNode | null = null;
-
-      if (!params.config.muteBacksound) {
-        try {
-          const capFn = (video as unknown as { captureStream?: () => MediaStream }).captureStream;
-          if (typeof capFn === 'function') {
-            const vidStream = capFn.call(video);
-            vidStream.getAudioTracks().forEach((t) => canvasStream.addTrack(t));
-            video.muted = false;
-          } else if (typeof AudioContext !== 'undefined') {
-            audioCtx = new AudioContext();
-            const srcNode = audioCtx.createMediaElementSource(video);
-            dest = audioCtx.createMediaStreamDestination();
-            srcNode.connect(dest);
-            dest.stream.getAudioTracks().forEach((t) => canvasStream.addTrack(t));
-            video.muted = false;
-          }
-        } catch {
-          video.muted = true;
-        }
-      } else {
-        video.muted = true;
+      if (Math.abs(video.currentTime - startTime) > 0.05) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finishSeek = () => {
+            if (settled) return;
+            settled = true;
+            video.removeEventListener('seeked', finishSeek);
+            window.clearTimeout(fallbackTimer);
+            resolve();
+          };
+          const fallbackTimer = window.setTimeout(finishSeek, 1500);
+          video.addEventListener('seeked', finishSeek);
+          video.currentTime = startTime;
+        });
       }
 
-      const recorder = new MediaRecorder(canvasStream, { mimeType });
+      ctx.drawImage(video, 0, 0, width, height);
+      drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
+
+      const canvasStream = canvas.captureStream(24);
+
+      if (sharedAudioDest) {
+        if (sharedAudioCtx?.state === 'suspended') {
+          await sharedAudioCtx.resume().catch(() => undefined);
+        }
+        sharedAudioDest.stream.getAudioTracks().forEach((t) => canvasStream.addTrack(t));
+      } else if (fallbackVideoCaptureStream) {
+        try {
+          const capFn = (video as unknown as { captureStream?: () => MediaStream }).captureStream;
+          const vidStream = capFn!.call(video);
+          vidStream.getAudioTracks().forEach((t) => canvasStream.addTrack(t));
+        } catch {
+          // ignore
+        }
+      }
+
+      const { recorder, mimeType: activeMimeType, ext: activeExt } = createMediaRecorderSafe(
+        canvasStream,
+        preferredMime
+      );
       const chunks: BlobPart[] = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
 
       recorder.start(250);
-      await video.play().catch(() => undefined);
+      video.muted = false;
+      try {
+        await video.play();
+      } catch {
+        // Fallback only if browser strictly blocks unmuted autoplay
+        video.muted = true;
+        await video.play().catch(() => undefined);
+      }
+
+      const partBasePct = 15 + (i / totalParts) * 80;
+      const partSpanPct = 80 / totalParts;
+      let lastUiEmitAt = 0;
+      const emitRenderProgress = () => {
+        const now = Date.now();
+        if (now - lastUiEmitAt < 350) return;
+        lastUiEmitAt = now;
+        const partElapsed = Math.max(0, Math.min(segDur, video.currentTime - startTime));
+        const partRatio = Math.min(1, partElapsed / Math.max(0.25, segDur));
+        const livePct = Math.min(96, Math.round(partBasePct + partRatio * partSpanPct));
+        params.onJobUpdate(
+          makeBaseJob({
+            status: 'processing',
+            progress: livePct,
+            stepLabel: `Memproses Part ${partNumber}/${totalParts} (${Math.round(partElapsed)}d / ${Math.round(segDur)}d)...`,
+            metadata: {
+              title: sourceTitle,
+              duration: totalDuration,
+              width,
+              height,
+              hasAudio: true,
+              audioChannels: 2,
+              estimatedSegments: totalParts,
+            },
+            segments: [...segments],
+          })
+        );
+      };
 
       await new Promise<void>((resolve) => {
         let rafId = 0;
         let finished = false;
+        let lastFrameAt = Date.now();
         const finishSegment = () => {
           if (finished) return;
           finished = true;
@@ -427,14 +686,22 @@ export async function runBrowserLocalVideoJob(params: {
         };
         video.addEventListener('ended', finishSegment);
         const guardTimer = window.setInterval(() => {
+          if (Date.now() - lastFrameAt > 120 && !finished) {
+            ctx.drawImage(video, 0, 0, width, height);
+            drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
+            lastFrameAt = Date.now();
+          }
+          emitRenderProgress();
           if (video.currentTime >= endTime - 0.05 || video.ended) {
             finishSegment();
           }
-        }, 200);
+        }, 120);
         const pump = () => {
           if (finished) return;
           ctx.drawImage(video, 0, 0, width, height);
           drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
+          lastFrameAt = Date.now();
+          emitRenderProgress();
           if (video.currentTime >= endTime - 0.05 || video.ended) {
             finishSegment();
             return;
@@ -444,19 +711,19 @@ export async function runBrowserLocalVideoJob(params: {
         rafId = requestAnimationFrame(pump);
       });
 
-      await new Promise<void>((resolve) => {
-        recorder.onstop = () => resolve();
-        recorder.stop();
-      });
-
-      canvasStream.getTracks().forEach((t) => t.stop());
-      if (audioCtx) {
-        await audioCtx.close().catch(() => undefined);
+      if (recorder.state === 'recording') {
+        await new Promise<void>((resolve) => {
+          recorder.onstop = () => resolve();
+          recorder.stop();
+        });
       }
 
-      const blob = new Blob(chunks, { type: mimeType });
+      // Only stop the canvas video tracks; keep sharedAudioDest track alive for subsequent parts
+      canvasStream.getVideoTracks().forEach((t) => t.stop());
+
+      const blob = new Blob(chunks, { type: activeMimeType });
       const segUrl = URL.createObjectURL(blob);
-      const filename = `${sourceTitle.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Part_${String(partNumber).padStart(2, '0')}.${ext}`;
+      const filename = `${sourceTitle.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Part_${String(partNumber).padStart(2, '0')}.${activeExt}`;
 
       segments.push({
         index: partNumber,
@@ -491,6 +758,9 @@ export async function runBrowserLocalVideoJob(params: {
     params.onJobUpdate(completed);
     return completed;
   } finally {
+    if (sharedAudioCtx) {
+      await sharedAudioCtx.close().catch(() => undefined);
+    }
     URL.revokeObjectURL(videoUrl);
   }
 }

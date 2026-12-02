@@ -501,6 +501,7 @@ export function verifyIntegrationApiKey(rawKey: string | undefined): boolean {
 export function createLicense(params: {
   customerName: string;
   customerContact?: string;
+  customKey?: string;
   plan: LicensePlan;
   durationDays: number;
   dailyLimit: number;
@@ -509,9 +510,28 @@ export function createLicense(params: {
   const durationDays = Math.min(3650, Math.max(1, Math.round(params.durationDays || 30)));
   const dailyLimit = Math.min(1000, Math.max(0, Math.round(params.dailyLimit ?? 0)));
 
+  let finalKey = '';
+  const rawCustom = (params.customKey || '').trim().toUpperCase();
+  if (rawCustom.length > 0) {
+    if (!/^[A-Z0-9_-]{3,40}$/.test(rawCustom)) {
+      throw new Error(
+        'Kode lisensi manual minimal 3 karakter dan hanya boleh huruf, angka, "-" atau "_".'
+      );
+    }
+    if (store.licenses.some((l) => l.key.toUpperCase() === rawCustom)) {
+      throw new Error(`Kode lisensi "${rawCustom}" sudah terdaftar. Gunakan kode lain.`);
+    }
+    finalKey = rawCustom;
+  } else {
+    finalKey = generateLicenseKeyString();
+    while (store.licenses.some((l) => l.key.toUpperCase() === finalKey)) {
+      finalKey = generateLicenseKeyString();
+    }
+  }
+
   const record: LicenseRecord = {
     id: crypto.randomUUID(),
-    key: generateLicenseKeyString(),
+    key: finalKey,
     customerName: (params.customerName || 'Penyewa ReelsCutter').trim().slice(0, 80),
     customerContact: params.customerContact?.trim().slice(0, 80) || undefined,
     plan: params.plan || 'monthly',
@@ -533,7 +553,7 @@ export function createLicense(params: {
 export function updateLicenseByAdmin(
   id: string,
   action: {
-    type: 'extend' | 'reset-device' | 'suspend' | 'activate' | 'revoke' | 'edit';
+    type: 'extend' | 'set-days' | 'reset-device' | 'suspend' | 'activate' | 'revoke' | 'edit';
     extraDays?: number;
     customerName?: string;
     customerContact?: string;
@@ -557,6 +577,15 @@ export function updateLicenseByAdmin(
           : Date.now();
       lic.expiresAt = new Date(baseTime + days * 24 * 60 * 60 * 1000).toISOString();
       lic.durationDays += days;
+      if (lic.status === 'expired') lic.status = 'active';
+      break;
+    }
+    case 'set-days': {
+      const days = Math.min(3650, Math.max(1, Math.round(action.extraDays || 30)));
+      lic.durationDays = days;
+      if (lic.activatedAt) {
+        lic.expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+      }
       if (lic.status === 'expired') lic.status = 'active';
       break;
     }
@@ -693,7 +722,7 @@ export function activateLicenseLocally(params: {
       deviceId: cleanDeviceId,
       mode: 'local',
     },
-    60 * 60 * 12
+    60 * 60 * 24 * 30
   );
 
   return { token, session, record: lic };

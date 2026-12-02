@@ -44,6 +44,7 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButto
 import {
   apiUrl,
   hasVideoBackendServer,
+  isCapacitorNative,
   licenseUrl,
   parseJsonSafe,
 } from './utils/apiBase';
@@ -51,6 +52,42 @@ import {
   fetchFacebookVideoFile,
   runBrowserLocalVideoJob,
 } from './utils/browserVideoProcessor';
+import { getDeviceIdentity } from './utils/deviceFingerprint';
+
+const LICENSE_STORAGE_KEY = 'rc_license_auth_v1';
+
+interface StoredLicenseAuth {
+  token: string;
+  session: ActiveLicenseSession;
+}
+
+function readStoredLicenseAuth(): StoredLicenseAuth | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(LICENSE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredLicenseAuth>;
+    if (parsed && typeof parsed.token === 'string' && parsed.token && parsed.session?.key) {
+      return { token: parsed.token, session: parsed.session };
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return null;
+}
+
+function writeStoredLicenseAuth(auth: StoredLicenseAuth | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!auth) {
+      localStorage.removeItem(LICENSE_STORAGE_KEY);
+    } else {
+      localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(auth));
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
 
 function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds));
@@ -179,8 +216,12 @@ export default function App() {
     }
   };
 
-  const [licenseToken, setLicenseToken] = useState<string | null>(null);
-  const [licenseSession, setLicenseSession] = useState<ActiveLicenseSession | null>(null);
+  const [licenseToken, setLicenseToken] = useState<string | null>(
+    () => readStoredLicenseAuth()?.token || null
+  );
+  const [licenseSession, setLicenseSession] = useState<ActiveLicenseSession | null>(
+    () => readStoredLicenseAuth()?.session || null
+  );
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [publicInfo, setPublicInfo] = useState<PublicLicenseInfo>({
     brand: 'ReelsCutter',
@@ -228,6 +269,7 @@ export default function App() {
     pct: number;
   } | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [uploadGuide, setUploadGuide] = useState<{
     partIndex: number;
     seoTitle: string;
@@ -291,14 +333,109 @@ export default function App() {
   const handleDownloadSegment = useCallback(
     async (seg: VideoSegment, filename: string, keyMarker: string) => {
       setDownloadError(null);
+      setDownloadNotice(null);
       if (seg.streamUrl.startsWith('blob:') || seg.streamUrl.startsWith('data:')) {
-        const anchor = document.createElement('a');
-        anchor.href = seg.downloadUrl || seg.streamUrl;
-        anchor.download = filename.includes('.') ? filename : `${filename}.mp4`;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        return;
+        const rawHref = seg.downloadUrl || seg.streamUrl;
+        let outName = filename.includes('.') ? filename : `${filename}.mp4`;
+        setDownloadProgress({
+          key: keyMarker,
+          label: `Menyiapkan ${outName}...`,
+          pct: 20,
+        });
+        try {
+          const blob = await fetch(rawHref).then((r) => r.blob());
+          if (blob.type.includes('webm') && outName.toLowerCase().endsWith('.mp4')) {
+            outName = outName.replace(/\.mp4$/i, '.webm');
+          }
+          const capPlugins = (
+            window as unknown as {
+              Capacitor?: {
+                Plugins?: {
+                  Filesystem?: {
+                    requestPermissions?: () => Promise<{ publicStorage?: string }>;
+                    writeFile: (opts: {
+                      path: string;
+                      data: string;
+                      directory: string;
+                      recursive?: boolean;
+                    }) => Promise<{ uri?: string }>;
+                  };
+                };
+              };
+            }
+          ).Capacitor?.Plugins;
+
+          if (capPlugins?.Filesystem?.writeFile) {
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Menyimpan ${outName} ke perangkat...`,
+              pct: 55,
+            });
+            try {
+              await capPlugins.Filesystem.requestPermissions?.();
+            } catch {
+              // ignore on Android 10+ scoped storage
+            }
+            const base64Data = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onloadend = () => {
+                const res = typeof reader.result === 'string' ? reader.result : '';
+                const commaIdx = res.indexOf(',');
+                resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+              };
+              reader.onerror = () => reject(new Error('Gagal membaca file video di perangkat.'));
+              reader.readAsDataURL(blob);
+            });
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Menulis file ke folder Documents...`,
+              pct: 85,
+            });
+            let savedLocation = `Documents/ReelsCutter/${outName}`;
+            try {
+              await capPlugins.Filesystem.writeFile({
+                path: `ReelsCutter/${outName}`,
+                data: base64Data,
+                directory: 'DOCUMENTS',
+                recursive: true,
+              });
+            } catch {
+              await capPlugins.Filesystem.writeFile({
+                path: `ReelsCutter/${outName}`,
+                data: base64Data,
+                directory: 'DATA',
+                recursive: true,
+              });
+              savedLocation = `Penyimpanan Aplikasi/ReelsCutter/${outName}`;
+            }
+            setDownloadNotice(`Tersimpan: ${savedLocation}`);
+            return;
+          }
+
+          if (isCapacitorNative()) {
+            throw new Error(
+              'Plugin penyimpanan perangkat belum aktif pada APK ini. Silakan rebuild APK terbaru.'
+            );
+          }
+
+          const anchor = document.createElement('a');
+          anchor.href = rawHref;
+          anchor.download = outName;
+          document.body.appendChild(anchor);
+          anchor.click();
+          document.body.removeChild(anchor);
+          setDownloadNotice(`Mengunduh file ${outName}...`);
+          return;
+        } catch (err) {
+          setDownloadError(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Gagal menyimpan video ke penyimpanan perangkat.'
+          );
+          return;
+        } finally {
+          setDownloadProgress((curr) => (curr?.key === keyMarker ? null : curr));
+        }
       }
 
       setDownloadProgress({
@@ -445,6 +582,50 @@ export default function App() {
     return () => URL.revokeObjectURL(url);
   }, [watermarkLogoFile]);
 
+  const clearLicenseAuth = useCallback(() => {
+    setLicenseToken(null);
+    setLicenseSession(null);
+    writeStoredLicenseAuth(null);
+  }, []);
+
+  const persistLicenseAuth = useCallback((token: string, session: ActiveLicenseSession) => {
+    setLicenseToken(token);
+    setLicenseSession(session);
+    writeStoredLicenseAuth({ token, session });
+  }, []);
+
+  const silentlyRenewLicenseToken = useCallback(async (): Promise<string | null> => {
+    const savedKey = licenseSession?.key || readStoredLicenseAuth()?.session?.key;
+    if (!savedKey) return null;
+    try {
+      const identity = await getDeviceIdentity();
+      const reAuth = await fetch(licenseUrl('/api/license/activate'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          licenseKey: savedKey,
+          deviceId: identity.deviceId,
+          deviceLabel: identity.deviceLabel,
+        }),
+      });
+      const reData = await parseJsonSafe<{
+        token?: string;
+        license?: ActiveLicenseSession;
+      }>(reAuth);
+      if (reAuth.ok && reData.token && reData.license) {
+        persistLicenseAuth(reData.token, reData.license);
+        return reData.token;
+      }
+      if (reAuth.status === 401 || reAuth.status === 403 || reAuth.status === 404) {
+        clearLicenseAuth();
+      }
+      return null;
+    } catch {
+      // Transient network error while waking from minimize: preserve current cached auth
+      return null;
+    }
+  }, [licenseSession?.key, clearLicenseAuth, persistLicenseAuth]);
+
   const refreshLicenseSession = useCallback(async () => {
     if (!licenseToken) return;
     try {
@@ -454,21 +635,24 @@ export default function App() {
           'X-License-Token': licenseToken,
         },
       });
-      if (resp.status === 401 || resp.status === 403) {
-        setLicenseToken(null);
-        setLicenseSession(null);
+      if (resp.status === 401) {
+        await silentlyRenewLicenseToken();
+        return;
+      }
+      if (resp.status === 403) {
+        clearLicenseAuth();
         return;
       }
       if (resp.ok) {
         const data = await parseJsonSafe<{ license?: ActiveLicenseSession }>(resp);
         if (data.license) {
-          setLicenseSession(data.license);
+          persistLicenseAuth(licenseToken, data.license);
         }
       }
     } catch {
-      // ignore transient network check
+      // ignore transient network check so minimizing/offline never logs user out
     }
-  }, [licenseToken]);
+  }, [licenseToken, silentlyRenewLicenseToken, clearLicenseAuth, persistLicenseAuth]);
 
   useEffect(() => {
     if (!licenseToken) return;
@@ -476,7 +660,18 @@ export default function App() {
     const timer = window.setInterval(() => {
       void refreshLicenseSession();
     }, 60000);
-    return () => window.clearInterval(timer);
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshLicenseSession();
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('pageshow', handleResume);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('pageshow', handleResume);
+    };
   }, [licenseToken, refreshLicenseSession]);
 
   const fetchJobs = useCallback(async () => {
@@ -493,8 +688,7 @@ export default function App() {
       });
       if (resp.status === 401) {
         if (licenseToken) {
-          setLicenseToken(null);
-          setLicenseSession(null);
+          void refreshLicenseSession();
         }
         return;
       }
@@ -508,7 +702,7 @@ export default function App() {
     } catch {
       // silent retry on next poll
     }
-  }, [activeStudioBearer, licenseToken]);
+  }, [activeStudioBearer, licenseToken, refreshLicenseSession]);
 
   useEffect(() => {
     if (activeStudioBearer && hasVideoBackendServer()) {
@@ -563,22 +757,37 @@ export default function App() {
       const probeEndpoint = hasVideoBackendServer()
         ? apiUrl('/api/probe-facebook')
         : licenseUrl('/api/probe-facebook');
-      const resp = await fetch(probeEndpoint, {
+      let usedToken = activeStudioBearer;
+      let resp = await fetch(probeEndpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeStudioBearer}`,
+          Authorization: `Bearer ${usedToken}`,
           ...(licenseToken ? { 'X-License-Token': licenseToken } : {}),
           ...(adminToken && !licenseToken ? { 'X-Admin-Token': adminToken } : {}),
         },
         body: JSON.stringify({ url: facebookUrl.trim() }),
       });
       if (resp.status === 401 && licenseToken) {
+        const renewed = await silentlyRenewLicenseToken();
+        if (renewed) {
+          usedToken = renewed;
+          resp = await fetch(probeEndpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${renewed}`,
+              'X-License-Token': renewed,
+            },
+            body: JSON.stringify({ url: facebookUrl.trim() }),
+          });
+        }
+      }
+      if (resp.status === 401 && licenseToken) {
         const errData = await parseJsonSafe<{ error?: string }>(resp).catch(() => ({
           error: undefined,
         }));
-        setLicenseToken(null);
-        setLicenseSession(null);
+        clearLicenseAuth();
         setProbeError(errData.error || 'Sesi lisensi berakhir. Silakan aktifkan ulang key.');
         return;
       }
@@ -621,25 +830,56 @@ export default function App() {
       return;
     }
 
+    // Synchronously unlock AudioContext inside user submit gesture before async network awaits
+    let preUnlockedAudioCtx: AudioContext | null = null;
+    if (!hasVideoBackendServer()) {
+      try {
+        const AudioCtxCtor =
+          typeof AudioContext !== 'undefined'
+            ? AudioContext
+            : (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtxCtor) {
+          preUnlockedAudioCtx = new AudioCtxCtor();
+          void preUnlockedAudioCtx.resume().catch(() => undefined);
+        }
+      } catch {
+        preUnlockedAudioCtx = null;
+      }
+    }
+
     setSubmitting(true);
     try {
       if (!hasVideoBackendServer()) {
-        if (licenseToken) {
-          const consumeResp = await fetch(licenseUrl('/api/license/consume'), {
+        let currentLicenseToken = licenseToken;
+        if (currentLicenseToken) {
+          let consumeResp = await fetch(licenseUrl('/api/license/consume'), {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              Authorization: `Bearer ${licenseToken}`,
-              'X-License-Token': licenseToken,
+              Authorization: `Bearer ${currentLicenseToken}`,
+              'X-License-Token': currentLicenseToken,
             },
           });
+          if (consumeResp.status === 401) {
+            const renewed = await silentlyRenewLicenseToken();
+            if (renewed) {
+              currentLicenseToken = renewed;
+              consumeResp = await fetch(licenseUrl('/api/license/consume'), {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${renewed}`,
+                  'X-License-Token': renewed,
+                },
+              });
+            }
+          }
           const consumeData = await parseJsonSafe<{
             license?: ActiveLicenseSession;
             error?: string;
           }>(consumeResp);
           if (consumeResp.status === 401) {
-            setLicenseToken(null);
-            setLicenseSession(null);
+            clearLicenseAuth();
             setSubmitError(consumeData.error || 'Sesi lisensi berakhir.');
             return;
           }
@@ -647,8 +887,8 @@ export default function App() {
             setSubmitError(consumeData.error || 'Gagal memverifikasi kuota lisensi.');
             return;
           }
-          if (consumeData.license) {
-            setLicenseSession(consumeData.license);
+          if (consumeData.license && currentLicenseToken) {
+            persistLicenseAuth(currentLicenseToken, consumeData.license);
           }
         }
 
@@ -702,22 +942,37 @@ export default function App() {
           });
 
           try {
-            const probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+            const effectiveBearer = currentLicenseToken || activeStudioBearer;
+            let probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${activeStudioBearer}`,
-                ...(licenseToken ? { 'X-License-Token': licenseToken } : {}),
-                ...(adminToken && !licenseToken ? { 'X-Admin-Token': adminToken } : {}),
+                Authorization: `Bearer ${effectiveBearer}`,
+                ...(currentLicenseToken ? { 'X-License-Token': currentLicenseToken } : {}),
+                ...(adminToken && !currentLicenseToken ? { 'X-Admin-Token': adminToken } : {}),
               },
               body: JSON.stringify({ url: facebookUrl.trim() }),
             });
-            if (probeResp.status === 401 && licenseToken) {
+            if (probeResp.status === 401 && currentLicenseToken) {
+              const renewed = await silentlyRenewLicenseToken();
+              if (renewed) {
+                currentLicenseToken = renewed;
+                probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${renewed}`,
+                    'X-License-Token': renewed,
+                  },
+                  body: JSON.stringify({ url: facebookUrl.trim() }),
+                });
+              }
+            }
+            if (probeResp.status === 401 && currentLicenseToken) {
               const errData = await parseJsonSafe<{ error?: string }>(probeResp).catch(() => ({
                 error: undefined,
               }));
-              setLicenseToken(null);
-              setLicenseSession(null);
+              clearLicenseAuth();
               setSubmitError(errData.error || 'Sesi lisensi berakhir.');
               return;
             }
@@ -760,22 +1015,28 @@ export default function App() {
               },
             });
 
+            const latestBearer = currentLicenseToken || activeStudioBearer;
             const proxyBase = licenseUrl('/api/fb-proxy');
             const sep = proxyBase.includes('?') ? '&' : '?';
-            const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(activeStudioBearer)}`;
+            const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(latestBearer)}`;
 
             localVideoFile = await fetchFacebookVideoFile({
               proxyUrl,
               directUrl: probeData.videoUrl,
               title: fbTitle,
-              token: activeStudioBearer,
+              token: latestBearer,
               onProgress: (loadedMb, pct) => {
                 const mappedProgress =
-                  pct >= 0 ? Math.min(15, 8 + Math.round((pct / 100) * 7)) : 12;
+                  pct >= 0
+                    ? Math.min(15, 8 + Math.round((pct / 100) * 7))
+                    : Math.min(15, 8 + Math.round(7 * (1 - Math.exp(-loadedMb / 8))));
                 emitLocalJob(jobId, {
                   status: 'downloading',
                   progress: mappedProgress,
-                  stepLabel: `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`,
+                  stepLabel:
+                    pct >= 0
+                      ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
+                      : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`,
                   metadata: {
                     title: fbTitle!,
                     duration: 0,
@@ -804,6 +1065,8 @@ export default function App() {
           }
         }
 
+        const audioCtxForJob = preUnlockedAudioCtx;
+        preUnlockedAudioCtx = null;
         try {
           const finishedJob = await runBrowserLocalVideoJob({
             sourceType,
@@ -812,6 +1075,7 @@ export default function App() {
             config: localConfig,
             existingJobId: fbLocalJobId,
             sourceTitle: fbTitle,
+            audioContext: audioCtxForJob,
             onJobUpdate: (updatedJob) => {
               setActiveJobId(updatedJob.id);
               setJobs((prev) => {
@@ -891,6 +1155,9 @@ export default function App() {
           : 'Koneksi ke server terputus saat mengirim pekerjaan.'
       );
     } finally {
+      if (preUnlockedAudioCtx) {
+        await preUnlockedAudioCtx.close().catch(() => undefined);
+      }
       setSubmitting(false);
     }
   };
@@ -1041,8 +1308,7 @@ export default function App() {
         <main className="flex-1">
           <LicenseGate
             onActivated={(token, session) => {
-              setLicenseToken(token);
-              setLicenseSession(session);
+              persistLicenseAuth(token, session);
               setViewMode('studio');
             }}
           />
@@ -1088,8 +1354,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setLicenseToken(null);
-                    setLicenseSession(null);
+                    clearLicenseAuth();
                     setJobs([]);
                     setActiveJobId(null);
                   }}
@@ -1216,6 +1481,13 @@ export default function App() {
                     <span className="font-mono">fb.watch</span>, dan{' '}
                     <span className="font-mono">facebook.com/watch</span>.
                   </p>
+
+                  {probingFb && (
+                    <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800 flex items-center gap-2.5">
+                      <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
+                      <span>Menghubungi Facebook &amp; membaca stream video...</span>
+                    </div>
+                  )}
 
                   {probeError && (
                     <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
@@ -1614,6 +1886,28 @@ export default function App() {
                 </div>
               )}
 
+              {(submitting || isJobRunning) && (
+                <div className="mb-4 p-3.5 bg-blue-50 border border-blue-200 rounded-lg space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-blue-900 truncate flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                      <span className="truncate">
+                        {activeJob?.stepLabel || 'Memverifikasi lisensi & memulai proses...'}
+                      </span>
+                    </span>
+                    <span className="font-mono font-bold tabular-nums text-blue-700 shrink-0">
+                      {activeJob ? `${activeJob.progress}%` : '...'}
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-600 transition-[width] duration-300"
+                      style={{ width: `${Math.max(6, activeJob?.progress || 6)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={submitting || Boolean(isJobRunning)}
@@ -1622,7 +1916,11 @@ export default function App() {
                 {submitting || isJobRunning ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Sedang Memproses Video...</span>
+                    <span>
+                      {activeJob
+                        ? `Sedang Memproses Video (${activeJob.progress}%)...`
+                        : 'Memulai Pemrosesan...'}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -1924,6 +2222,7 @@ export default function App() {
                 </div>
 
                 {activeJob?.status === 'completed' && activeJob.segments.length > 0 && (
+                  !activeJob.zipDownloadUrl ||
                   activeJob.segments.reduce((acc, s) => acc + s.sizeBytes, 0) > 24 * 1024 * 1024 ? (
                     <button
                       type="button"
@@ -1932,9 +2231,9 @@ export default function App() {
                       className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                     >
                       <FolderArchive className="w-4 h-4" />
-                      <span>Unduh Semua ({activeJob.segments.length} MP4 Utuh)</span>
+                      <span>Unduh Semua ({activeJob.segments.length} Video)</span>
                     </button>
-                  ) : activeJob.zipDownloadUrl ? (
+                  ) : (
                     <a
                       href={activeJob.zipDownloadUrl}
                       className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
@@ -1942,16 +2241,18 @@ export default function App() {
                       <FolderArchive className="w-4 h-4" />
                       <span>Unduh Semua (.ZIP)</span>
                     </a>
-                  ) : null
+                  )
                 )}
               </div>
 
-              {(downloadProgress || downloadError) && (
+              {(downloadProgress || downloadError || downloadNotice) && (
                 <div
-                  className={`px-6 py-3 border-b text-xs flex flex-wrap items-center justify-between gap-3 ${
+                  className={`px-6 py-3 border-b text-xs ${
                     downloadError
-                      ? 'bg-red-50 border-red-200 text-red-800'
-                      : 'bg-blue-50 border-blue-200 text-blue-950'
+                      ? 'bg-red-50 border-red-200 text-red-800 flex flex-wrap items-center justify-between gap-3'
+                      : downloadNotice
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900 flex flex-wrap items-center justify-between gap-3'
+                        : 'bg-blue-50 border-blue-200 text-blue-950 space-y-2'
                   }`}
                 >
                   {downloadError ? (
@@ -1965,13 +2266,34 @@ export default function App() {
                         Tutup
                       </button>
                     </>
+                  ) : downloadNotice ? (
+                    <>
+                      <span className="font-medium">{downloadNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setDownloadNotice(null)}
+                        className="underline cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                    </>
                   ) : downloadProgress ? (
                     <>
-                      <div className="flex items-center gap-2 font-medium">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
-                        <span>{downloadProgress.label}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 font-medium">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                          <span>{downloadProgress.label}</span>
+                        </div>
+                        <span className="font-mono font-semibold tabular-nums">
+                          {downloadProgress.pct}%
+                        </span>
                       </div>
-                      <span className="font-mono tabular-nums">{downloadProgress.pct}%</span>
+                      <div className="w-full h-1.5 bg-blue-100 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-blue-600 transition-[width] duration-200"
+                          style={{ width: `${Math.max(5, downloadProgress.pct)}%` }}
+                        />
+                      </div>
                     </>
                   ) : null}
                 </div>

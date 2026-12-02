@@ -129,22 +129,22 @@ function buildStandaloneAdminReelsFiles(): {
       <!-- ADMIN LOGIN (Hanya Sandi Admin, bersih & langsung pakai) -->
       <section id="auth-section" class="auth-wrap">
         <div class="card auth-card">
-          <p class="eyebrow">newfixpanel · limopancer.com/reels/</p>
-          <h1 id="auth-heading">Masuk Panel Admin</h1>
+          <p class="eyebrow">Panel Admin · limopancer.com/reels/</p>
+          <h1 id="auth-heading">Masuk Panel Admin Sewa Lisensi</h1>
           <p id="auth-desc" class="muted">
-            Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), batas waktu sewa, reset perangkat, nomor WhatsApp, TikTok, dan pengumuman user.
+            Masukkan password admin untuk mengelola penyewa, masa aktif kunci, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.
           </p>
 
           <form id="auth-form" class="stack-form">
             <div class="field">
-              <label id="passcode-label" for="admin-passcode">Sandi Admin</label>
+              <label id="passcode-label" for="admin-passcode">Password Admin</label>
               <input
                 id="admin-passcode"
                 type="password"
                 required
                 minlength="6"
                 autocomplete="current-password"
-                placeholder="Masukkan sandi admin (min. 6 karakter)"
+                placeholder="Masukkan password admin (min. 6 karakter)"
               />
             </div>
 
@@ -154,6 +154,15 @@ function buildStandaloneAdminReelsFiles(): {
               Masuk Panel Admin
             </button>
           </form>
+
+          <div class="auth-info-box">
+            <div class="auth-info-title">File ZIP Hosting &amp; GitHub APK Tersedia Setelah Login Admin:</div>
+            <ul class="mono auth-info-list">
+              <li>1. newfixapk-github.zip (Build → newfixapk.apk)</li>
+              <li>2. newfixpanel.zip (Upload ke limopancer.com/reels/)</li>
+              <li>3. ReelsCutter-Hosting-FullStack.zip (Opsional Node.js)</li>
+            </ul>
+          </div>
         </div>
       </section>
 
@@ -191,10 +200,24 @@ function buildStandaloneAdminReelsFiles(): {
         <div id="tab-licenses" class="tab-panel">
           <div class="grid-main">
             <form id="create-license-form" class="card stack-form">
-              <h2>Buat Kunci Lisensi Baru</h2>
+              <div class="form-head-row">
+                <h2>Buat Kunci Lisensi Baru</h2>
+                <button id="btn-preset-owner" type="button" class="preset-btn">Preset OWNER</button>
+              </div>
+              <div class="field">
+                <label for="custom-key">Kode Lisensi (Manual / Acak)</label>
+                <input
+                  id="custom-key"
+                  type="text"
+                  maxlength="40"
+                  placeholder="Kosongkan = acak · atau ketik misal: OWNER"
+                  style="text-transform: uppercase; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;"
+                />
+                <span class="field-hint">Isi manual misalnya <strong>OWNER</strong> / <strong>VIP-01</strong>, atau kosongkan untuk kode acak RC-XXXX.</span>
+              </div>
               <div class="field">
                 <label for="cust-name">Nama / Catatan Penyewa</label>
-                <input id="cust-name" type="text" required placeholder="Contoh: Budi Santoso" />
+                <input id="cust-name" type="text" placeholder="Contoh: Owner / Budi Santoso" />
               </div>
               <div class="field">
                 <label for="cust-contact">WhatsApp / Email Penyewa (Opsional)</label>
@@ -224,7 +247,7 @@ function buildStandaloneAdminReelsFiles(): {
                   <input id="batch-count" type="number" min="1" max="20" value="1" />
                 </div>
               </div>
-              <p class="muted">Kuota/Hr = 0 berarti tanpa batas harian. Masa aktif mulai berjalan saat user login memakai key.</p>
+              <p class="muted">Kuota/Hr = 0 berarti unlimited. Kunci langsung berstatus <strong>Aktif</strong> dan siap login di APK.</p>
               <div class="field">
                 <label for="lic-notes">Catatan Order (Opsional)</label>
                 <input id="lic-notes" type="text" placeholder="Transfer BCA / Order #101" />
@@ -445,6 +468,7 @@ body {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 24px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 .eyebrow {
@@ -753,6 +777,92 @@ td {
   color: #b91c1c;
 }
 
+.form-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preset-btn {
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 6px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  cursor: pointer;
+}
+
+.preset-btn:hover {
+  background: #dbeafe;
+}
+
+.field-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+
+.status-active {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #047857;
+}
+
+.status-suspended {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #b45309;
+}
+
+.status-expired {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+
+.status-revoked {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #b91c1c;
+}
+
+.auth-info-box {
+  margin-top: 18px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  font-size: 11px;
+  color: #1e3a8a;
+}
+
+.auth-info-title {
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.auth-info-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: #1e40af;
+}
+
 .code-box {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   padding: 12px;
@@ -854,16 +964,16 @@ td {
         var data = await safeJson(resp);
         state.needsSetup = Boolean(data.needsSetup);
         el('auth-heading').textContent = state.needsSetup
-          ? 'Buat Sandi Admin Pertama Kali'
-          : 'Masuk Panel Admin';
+          ? 'Buat Password Admin Pertama Kali'
+          : 'Masuk Panel Admin Sewa Lisensi';
         el('auth-desc').textContent = state.needsSetup
-          ? 'Panel siap digunakan. Buat sandi admin baru (min. 6 karakter) untuk mengunci panel admin ini.'
-          : 'Masukkan sandi admin untuk mengelola kunci lisensi (1 User 1 Key), batas waktu sewa, WhatsApp, TikTok, dan pengumuman user.';
+          ? 'Panel siap digunakan. Buat password admin baru (min. 6 karakter) untuk mengunci panel admin ini.'
+          : 'Masukkan password admin untuk mengelola penyewa, masa aktif kunci, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.';
         el('passcode-label').textContent = state.needsSetup
-          ? 'Buat Sandi Admin Baru'
-          : 'Sandi Admin';
+          ? 'Buat Password Admin Baru'
+          : 'Password Admin';
         el('btn-login-submit').textContent = state.needsSetup
-          ? 'Simpan Sandi & Masuk Panel'
+          ? 'Simpan Password & Masuk Panel'
           : 'Masuk Panel Admin';
       }
     } catch (_) {
@@ -951,7 +1061,7 @@ td {
         var rem = Math.max(0, Math.ceil((new Date(lic.expiresAt).getTime() - Date.now()) / 86400000));
         tdDur.textContent = rem + 'h lagi (s/d ' + new Date(lic.expiresAt).toLocaleDateString('id-ID') + ')';
       } else {
-        tdDur.textContent = lic.durationDays + ' hari (Belum aktif)';
+        tdDur.textContent = 'Siap dipakai · ' + lic.durationDays + ' hari';
       }
 
       var tdDev = document.createElement('td');
@@ -962,7 +1072,17 @@ td {
       tdQuota.textContent = String(lic.usageCountToday || 0) + '/' + (lic.dailyLimit === 0 ? '∞' : lic.dailyLimit);
 
       var tdStatus = document.createElement('td');
-      tdStatus.textContent = lic.status;
+      var badge = document.createElement('span');
+      var statusMap = {
+        active: ['Aktif', 'status-active'],
+        suspended: ['Ditangguhkan', 'status-suspended'],
+        expired: ['Kedaluwarsa', 'status-expired'],
+        revoked: ['Dicabut', 'status-revoked']
+      };
+      var infoStatus = statusMap[lic.status] || [lic.status, 'status-expired'];
+      badge.className = 'status-badge ' + infoStatus[1];
+      badge.textContent = infoStatus[0];
+      tdStatus.appendChild(badge);
 
       var tdAct = document.createElement('td');
       tdAct.className = 'right';
@@ -979,6 +1099,11 @@ td {
       tdAct.appendChild(makeBtn('Salin Key', '', function () {
         if (navigator.clipboard) navigator.clipboard.writeText(lic.key);
         showBanner('Kode lisensi ' + lic.key + ' disalin.');
+      }));
+      tdAct.appendChild(makeBtn('Info WA', '', function () {
+        var waMsg = 'Halo ' + lic.customerName + ', berikut lisensi ReelsCutter (limopancer.com/reels/) Anda:\\nKode Lisensi: ' + lic.key + '\\nMasa Aktif: ' + lic.durationDays + ' Hari (1 User 1 Key)';
+        if (navigator.clipboard) navigator.clipboard.writeText(waMsg);
+        showBanner('Pesan info WA untuk ' + lic.key + ' disalin.');
       }));
       tdAct.appendChild(makeBtn('+30h', '', function () {
         licenseAction(lic.id, 'extend', 30);
@@ -1131,27 +1256,50 @@ td {
     el('dur-days').value = String(map[e.target.value] || 30);
   });
 
+  el('custom-key').addEventListener('input', function (e) {
+    var cleaned = (e.target.value || '').toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    e.target.value = cleaned;
+    el('batch-count').disabled = Boolean(cleaned);
+    if (cleaned) el('batch-count').value = '1';
+  });
+
+  el('btn-preset-owner').addEventListener('click', function () {
+    el('custom-key').value = 'OWNER';
+    el('cust-name').value = 'Owner ReelsCutter';
+    el('plan-select').value = 'yearly';
+    el('dur-days').value = '3650';
+    el('daily-limit').value = '0';
+    el('batch-count').value = '1';
+    el('batch-count').disabled = true;
+    el('lic-notes').value = 'Akses Penuh Owner';
+  });
+
   el('create-license-form').addEventListener('submit', async function (e) {
     e.preventDefault();
+    var cKey = el('custom-key').value.trim().toUpperCase();
+    var cName = el('cust-name').value.trim() || (cKey ? ('Pemilik ' + cKey) : 'Penyewa ReelsCutter');
     var resp = await apiFetch('/api/admin/licenses', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        customerName: el('cust-name').value.trim(),
+        customKey: cKey || undefined,
+        customerName: cName,
         customerContact: el('cust-contact').value.trim(),
         plan: el('plan-select').value,
         durationDays: Number(el('dur-days').value),
         dailyLimit: Number(el('daily-limit').value),
-        count: Number(el('batch-count').value),
+        count: cKey ? 1 : Number(el('batch-count').value),
         notes: el('lic-notes').value.trim()
       })
     });
     var data = await safeJson(resp);
     if (resp.ok && data.licenses && data.licenses.length) {
+      el('custom-key').value = '';
+      el('batch-count').disabled = false;
       el('cust-name').value = '';
       el('cust-contact').value = '';
       el('lic-notes').value = '';
-      showBanner('Berhasil buat kunci lisensi: ' + data.licenses[0].key);
+      showBanner('Berhasil buat kunci lisensi aktif: ' + data.licenses[0].key);
       await loadOverview();
     } else {
       showBanner(data.error || 'Gagal membuat lisensi.', true);
@@ -1223,6 +1371,7 @@ header('Content-Type: application/json; charset=utf-8');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token, X-License-Token, X-Integration-Key, Range');
+header('Access-Control-Expose-Headers: Content-Length, Content-Range, Content-Type');
 
 if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'OPTIONS') {
   http_response_code(204);
@@ -1806,19 +1955,31 @@ if ($method === 'GET' && $route === '/api/admin/overview') {
 if ($method === 'POST' && $route === '/api/admin/licenses') {
   requireAdmin($store);
   $body = getJsonBody();
-  $count = max(1, min(20, (int)($body['count'] ?? 1)));
+  $customKey = strtoupper(trim((string)($body['customKey'] ?? '')));
+  if ($customKey !== '') {
+    if (!preg_match('/^[A-Z0-9_-]{3,40}$/', $customKey)) {
+      sendJson(400, ['error' => 'Kode lisensi manual minimal 3 karakter dan hanya boleh huruf, angka, "-" atau "_".']);
+    }
+    foreach ($store['licenses'] as $existing) {
+      if (strtoupper((string)($existing['key'] ?? '')) === $customKey) {
+        sendJson(400, ['error' => 'Kode lisensi "' . $customKey . '" sudah terdaftar. Gunakan kode lain.']);
+      }
+    }
+  }
+  $count = $customKey !== '' ? 1 : max(1, min(20, (int)($body['count'] ?? 1)));
   $days = max(1, min(3650, (int)($body['durationDays'] ?? 30)));
   $limit = max(0, min(1000, (int)($body['dailyLimit'] ?? 20)));
   $plan = (string)($body['plan'] ?? 'monthly');
-  $custName = substr(trim((string)($body['customerName'] ?? 'Penyewa ReelsCutter')), 0, 80);
+  $custName = substr(trim((string)($body['customerName'] ?? ($customKey !== '' ? 'Pemilik ' . $customKey : 'Penyewa ReelsCutter'))), 0, 80);
   $custContact = substr(trim((string)($body['customerContact'] ?? '')), 0, 80);
   $notes = substr(trim((string)($body['notes'] ?? '')), 0, 200);
 
   $created = [];
   for ($i = 0; $i < $count; $i++) {
+    $genKey = $customKey !== '' ? $customKey : generateLicenseKey();
     $rec = [
       'id' => generateUuid(),
-      'key' => generateLicenseKey(),
+      'key' => $genKey,
       'customerName' => $count > 1 ? ($custName . ' #' . ($i + 1)) : ($custName !== '' ? $custName : 'Penyewa ReelsCutter'),
       'customerContact' => $custContact !== '' ? $custContact : null,
       'plan' => $plan,
@@ -2333,8 +2494,9 @@ if ($method === 'GET' && $route === '/api/fb-proxy') {
     if (function_exists('header_remove')) {
       @header_remove('Content-Type');
     }
-    header('Content-Type: video/mp4');
-    header('Cache-Control: no-store');
+    $upstreamStatus = 200;
+    $fbProxyFailed = false;
+    $sentVideoHeader = false;
 
     $ch = curl_init($safeMediaUrl);
     curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
@@ -2349,18 +2511,41 @@ if ($method === 'GET' && $route === '/api/fb-proxy') {
       $reqHeaders[] = 'Range: ' . $range;
     }
     curl_setopt($ch, CURLOPT_HTTPHEADER, $reqHeaders);
-    curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($chHandle, $line) {
-      if (stripos($line, 'HTTP/') === 0 && strpos($line, '206') !== false) {
-        http_response_code(206);
+    curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($chHandle, $line) use (&$upstreamStatus, &$fbProxyFailed, &$sentVideoHeader) {
+      if (preg_match('/^HTTP\\/[0-9.]+\\s+(\\d+)/i', trim($line), $m)) {
+        $code = (int)$m[1];
+        $upstreamStatus = $code;
+        if ($code >= 400) {
+          $fbProxyFailed = true;
+        } else {
+          $fbProxyFailed = false;
+          if ($code === 206) {
+            http_response_code(206);
+          }
+        }
+        return strlen($line);
       }
-      foreach (['content-type:', 'content-length:', 'content-range:', 'accept-ranges:'] as $prefix) {
-        if (stripos($line, $prefix) === 0) {
-          header(trim($line));
+      if (!$fbProxyFailed) {
+        foreach (['content-type:', 'content-length:', 'content-range:', 'accept-ranges:'] as $prefix) {
+          if (stripos($line, $prefix) === 0) {
+            if (stripos($line, 'content-type:') === 0) {
+              $sentVideoHeader = true;
+            }
+            header(trim($line));
+          }
         }
       }
       return strlen($line);
     });
-    curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($chHandle, $chunk) {
+    curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($chHandle, $chunk) use (&$fbProxyFailed, &$sentVideoHeader) {
+      if ($fbProxyFailed) {
+        return strlen($chunk);
+      }
+      if (!$sentVideoHeader) {
+        header('Content-Type: video/mp4');
+        header('Cache-Control: no-store');
+        $sentVideoHeader = true;
+      }
       echo $chunk;
       if (function_exists('ob_get_level') && ob_get_level() > 0) {
         @ob_flush();
@@ -2368,8 +2553,15 @@ if ($method === 'GET' && $route === '/api/fb-proxy') {
       flush();
       return strlen($chunk);
     });
-    curl_exec($ch);
+    $ok = curl_exec($ch);
+    $curlErr = curl_error($ch);
     curl_close($ch);
+    if ($fbProxyFailed || $ok === false) {
+      if (!headers_sent()) {
+        header('Content-Type: application/json; charset=utf-8');
+        sendJson(502, ['error' => $fbProxyFailed ? ('CDN Facebook menolak unduhan video (HTTP ' . $upstreamStatus . ').') : ('Gagal mengunduh stream Facebook: ' . $curlErr)]);
+      }
+    }
     exit;
   }
 

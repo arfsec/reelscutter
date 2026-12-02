@@ -3,6 +3,10 @@ const rawConfiguredLicenseBase = (import.meta.env.VITE_LICENSE_API_URL || '').tr
 
 export function isCapacitorNative(): boolean {
   if (typeof window === 'undefined') return false;
+  const capNative = (
+    window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }
+  ).Capacitor?.isNativePlatform?.();
+  if (capNative) return true;
   const { protocol, hostname, port } = window.location;
   if (protocol === 'capacitor:' || protocol === 'ionic:') return true;
   return hostname === 'localhost' && !port;

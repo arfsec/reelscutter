@@ -6,6 +6,7 @@ import {
   Download,
   FolderArchive,
   KeyRound,
+  Loader2,
   Lock,
   Plus,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   Webhook,
 } from 'lucide-react';
@@ -87,7 +89,7 @@ jobs:
 
       - name: Configure Capacitor Android
         run: |
-          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem
           npx cap add android || true
           npx cap sync android
 
@@ -135,6 +137,9 @@ export default function AdminPanel({
   const [integration, setIntegration] = useState<IntegrationConfigView | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [daysModalLic, setDaysModalLic] = useState<LicenseRecord | null>(null);
+  const [daysModalInput, setDaysModalInput] = useState(30);
 
   // Filter & Search
   const [searchQuery, setSearchQuery] = useState('');
@@ -142,6 +147,7 @@ export default function AdminPanel({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Create License Form
+  const [customKey, setCustomKey] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerContact, setCustomerContact] = useState('');
   const [plan, setPlan] = useState<LicensePlan>('monthly');
@@ -282,6 +288,8 @@ export default function AdminPanel({
     if (!adminToken) return;
     setCreating(true);
     setActionBanner(null);
+    setActionError(null);
+    const cleanedCustom = customKey.trim().toUpperCase();
     try {
       const resp = await fetch(apiUrl('/api/admin/licenses'), {
         method: 'POST',
@@ -290,38 +298,55 @@ export default function AdminPanel({
           Authorization: `Bearer ${adminToken}`,
         },
         body: JSON.stringify({
-          customerName: customerName.trim() || 'Penyewa ReelsCutter',
+          customerName: customerName.trim() || (cleanedCustom ? `Pemilik ${cleanedCustom}` : 'Penyewa ReelsCutter'),
           customerContact: customerContact.trim(),
+          customKey: cleanedCustom || undefined,
           plan,
           durationDays,
           dailyLimit,
-          count: batchCount,
+          count: cleanedCustom ? 1 : batchCount,
           notes: notes.trim(),
         }),
       });
       const data = (await resp.json()) as { licenses?: LicenseRecord[]; error?: string };
       if (!resp.ok || !data.licenses) {
-        setActionBanner(data.error || 'Gagal membuat lisensi.');
+        setActionError(data.error || 'Gagal membuat kunci lisensi.');
         return;
       }
+      setCustomKey('');
       setCustomerName('');
       setCustomerContact('');
       setNotes('');
       setActionBanner(
-        `${data.licenses.length} kunci lisensi baru dibuat: ${data.licenses[0].key}`
+        `${data.licenses.length} kunci lisensi aktif berhasil dibuat: ${data.licenses[0].key}`
       );
       await fetchOverview();
+    } catch {
+      setActionError('Gagal terhubung ke server saat membuat lisensi.');
     } finally {
       setCreating(false);
     }
   };
 
+  const handleApplyOwnerPreset = () => {
+    setCustomKey('OWNER');
+    setCustomerName('Owner ReelsCutter');
+    setPlan('yearly');
+    setDurationDays(3650);
+    setDailyLimit(0);
+    setBatchCount(1);
+    setNotes('Akses Penuh Owner');
+    setActionError(null);
+  };
+
   const handleLicenseAction = async (
     id: string,
-    type: 'extend' | 'reset-device' | 'suspend' | 'activate' | 'revoke',
+    type: 'extend' | 'set-days' | 'reset-device' | 'suspend' | 'activate' | 'revoke',
     extraDays?: number
   ) => {
     if (!adminToken) return;
+    setActionError(null);
+    setActionBanner(null);
     const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
       method: 'PATCH',
       headers: {
@@ -330,26 +355,35 @@ export default function AdminPanel({
       },
       body: JSON.stringify({ type, extraDays }),
     });
+    const data = (await resp.json().catch(() => ({}))) as { error?: string };
     if (resp.ok) {
       setActionBanner(
         type === 'reset-device'
           ? 'Kunci perangkat direset. User dapat mengaktifkan ulang di perangkat baru.'
           : type === 'extend'
             ? `Masa sewa diperpanjang +${extraDays || 30} hari.`
-            : 'Status lisensi diperbarui.'
+            : type === 'set-days'
+              ? `Batas waktu lisensi diatur menjadi ${extraDays || 30} hari.`
+              : 'Status lisensi diperbarui.'
       );
       await fetchOverview();
+    } else {
+      setActionError(data.error || 'Gagal memperbarui status lisensi.');
     }
   };
 
   const handleDeleteLicense = async (id: string) => {
     if (!adminToken) return;
+    setActionError(null);
     const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     if (resp.ok) {
+      setActionBanner('Kunci lisensi berhasil dihapus.');
       await fetchOverview();
+    } else {
+      setActionError('Gagal menghapus kunci lisensi.');
     }
   };
 
@@ -644,8 +678,24 @@ export default function AdminPanel({
         </div>
       </div>
 
+      {actionError && (
+        <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs font-medium text-red-800 flex items-center justify-between gap-4 shadow-xs">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-red-700 hover:underline cursor-pointer"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
+
       {actionBanner && (
-        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-medium text-emerald-900 flex items-center justify-between gap-4">
+        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-medium text-emerald-900 flex items-center justify-between gap-4 shadow-xs">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
             <span>{actionBanner}</span>
@@ -702,26 +752,68 @@ export default function AdminPanel({
           {/* Left: Issue New Rental License */}
           <form
             onSubmit={handleCreateLicense}
-            className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+            className="lg:col-span-4 bg-white border border-slate-200 rounded-xl shadow-xs p-6 space-y-4"
           >
-            <div className="flex items-center gap-2">
-              <KeyRound className="w-4 h-4 text-blue-600" />
-              <h2 className="font-display text-base font-semibold text-slate-900">
-                Terbitkan Lisensi Sewa Baru
-              </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-blue-600" />
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Terbitkan Lisensi Baru
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={handleApplyOwnerPreset}
+                className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Preset OWNER</span>
+              </button>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="custom-key" className="block text-xs font-medium text-slate-700">
+                  Kode Lisensi (Manual / Acak)
+                </label>
+                {customKey && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomKey('')}
+                    className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    Pakai Acak
+                  </button>
+                )}
+              </div>
+              <input
+                id="custom-key"
+                type="text"
+                maxLength={40}
+                value={customKey}
+                onChange={(e) => {
+                  const cleaned = e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+                  setCustomKey(cleaned);
+                  if (cleaned) setBatchCount(1);
+                }}
+                placeholder="Kosongkan = acak · atau ketik misal: OWNER"
+                className="w-full px-3 py-2 text-sm font-mono uppercase bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 focus:bg-white"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Ketik kode sendiri seperti <span className="font-mono font-semibold text-slate-700">OWNER</span> atau <span className="font-mono font-semibold text-slate-700">VIP-01</span>, atau kosongkan untuk kode acak.
+              </p>
             </div>
 
             <div>
               <label htmlFor="cust-name" className="block text-xs font-medium text-slate-700 mb-1">
-                Nama Penyewa
+                Nama Penyewa / Pemilik
               </label>
               <input
                 id="cust-name"
                 type="text"
-                required
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="Contoh: Budi Santoso"
+                placeholder="Contoh: Owner / Budi Santoso"
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
               />
             </div>
@@ -731,7 +823,7 @@ export default function AdminPanel({
                 htmlFor="cust-contact"
                 className="block text-xs font-medium text-slate-700 mb-1"
               >
-                WhatsApp / Email Penyewa
+                WhatsApp / Email Penyewa (Opsional)
               </label>
               <input
                 id="cust-contact"
@@ -811,15 +903,16 @@ export default function AdminPanel({
                   type="number"
                   min={1}
                   max={20}
-                  value={batchCount}
+                  disabled={Boolean(customKey.trim())}
+                  value={customKey.trim() ? 1 : batchCount}
                   onChange={(e) => setBatchCount(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg"
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white disabled:bg-slate-100 border border-slate-300 rounded-lg"
                 />
               </div>
             </div>
             <p className="text-[11px] text-slate-500">
-              Kuota/Hari = <span className="font-mono">0</span> berarti tanpa batas harian. Masa
-              aktif mulai berjalan saat kunci pertama kali diaktifkan penyewa.
+              Kuota/Hari = <span className="font-mono">0</span> berarti unlimited. Kunci langsung
+              berstatus <strong>Aktif</strong> dan siap dipakai login di APK/web.
             </p>
 
             <div>
@@ -839,10 +932,16 @@ export default function AdminPanel({
             <button
               type="submit"
               disabled={creating}
-              className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
-              <Plus className="w-4 h-4" />
-              <span>{creating ? 'Menerbitkan...' : 'Buat Kunci Lisensi'}</span>
+              {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+              <span>
+                {creating
+                  ? 'Menerbitkan...'
+                  : customKey.trim()
+                    ? `Buat Key "${customKey.trim()}"`
+                    : 'Buat Kunci Lisensi'}
+              </span>
             </button>
           </form>
 
@@ -937,12 +1036,14 @@ export default function AdminPanel({
                           </td>
                           <td className="py-3 px-3 tabular-nums whitespace-nowrap">
                             <div className="font-medium text-slate-900">
-                              {lic.activatedAt ? `${remainingDays} hari tersisa` : `${lic.durationDays} hari (Belum aktif)`}
+                              {lic.activatedAt
+                                ? `${remainingDays} hari tersisa`
+                                : `Siap dipakai · ${lic.durationDays} hari`}
                             </div>
                             <div className="text-[11px] text-slate-500">
                               {lic.expiresAt
                                 ? `s/d ${new Date(lic.expiresAt).toLocaleDateString('id-ID')}`
-                                : 'Mulai saat aktivasi'}
+                                : 'Masa aktif hitung saat login APK'}
                             </div>
                           </td>
                           <td className="py-3 px-3 max-w-[160px]">
@@ -960,13 +1061,21 @@ export default function AdminPanel({
                           </td>
                           <td className="py-3 px-3 whitespace-nowrap font-medium">
                             {lic.status === 'active' ? (
-                              <span className="text-emerald-700">Aktif</span>
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-700">
+                                Aktif
+                              </span>
                             ) : lic.status === 'suspended' ? (
-                              <span className="text-amber-700">Ditangguhkan</span>
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                                Ditangguhkan
+                              </span>
                             ) : lic.status === 'expired' ? (
-                              <span className="text-slate-500">Kedaluwarsa</span>
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-600">
+                                Kedaluwarsa
+                              </span>
                             ) : (
-                              <span className="text-red-700">Dicabut</span>
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-red-50 border border-red-200 text-[11px] font-semibold text-red-700">
+                                Dicabut
+                              </span>
                             )}
                           </td>
                           <td className="py-3 px-5 text-right whitespace-nowrap">
@@ -984,6 +1093,16 @@ export default function AdminPanel({
                                 className="px-2 py-1 text-[11px] font-medium border border-slate-200 rounded bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
                               >
                                 +30h
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDaysModalLic(lic);
+                                  setDaysModalInput(lic.durationDays || 30);
+                                }}
+                                className="px-2 py-1 text-[11px] font-medium border border-blue-200 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 cursor-pointer"
+                              >
+                                Atur Hari
                               </button>
                               {lic.boundDeviceId && (
                                 <button
@@ -1510,6 +1629,56 @@ export default function AdminPanel({
                     <span>Salin Isi build-apk.yml</span>
                   </>
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {daysModalLic && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl shadow-lg p-6 space-y-4">
+            <div>
+              <h3 className="font-display text-base font-bold text-slate-900">
+                Atur Batas Waktu Key
+              </h3>
+              <p className="text-xs text-slate-600 mt-1">
+                Kunci: <strong className="font-mono">{daysModalLic.key}</strong> ({daysModalLic.customerName})
+              </p>
+            </div>
+            <div>
+              <label htmlFor="modal-days-input" className="block text-xs font-medium text-slate-700 mb-1">
+                Durasi Masa Aktif Baru (Hari)
+              </label>
+              <input
+                id="modal-days-input"
+                type="number"
+                min={1}
+                max={3650}
+                value={daysModalInput}
+                onChange={(e) => setDaysModalInput(Number(e.target.value))}
+                className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDaysModalLic(null)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = daysModalLic.id;
+                  const days = Math.max(1, Math.min(3650, Math.round(daysModalInput || 30)));
+                  setDaysModalLic(null);
+                  void handleLicenseAction(id, 'set-days', days);
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Simpan Batas Waktu
               </button>
             </div>
           </div>

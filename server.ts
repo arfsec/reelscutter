@@ -470,7 +470,10 @@ async function startServer(): Promise<void> {
 
       const durationDays = Number(req.body?.durationDays || defaultDays[plan]);
       const dailyLimit = Number(req.body?.dailyLimit ?? 0);
-      const count = Math.min(20, Math.max(1, Math.round(Number(req.body?.count || 1))));
+      const customKey = typeof req.body?.customKey === 'string' ? req.body.customKey.trim() : '';
+      const count = customKey
+        ? 1
+        : Math.min(20, Math.max(1, Math.round(Number(req.body?.count || 1))));
 
       const created = Array.from({ length: count }, (_, idx) =>
         createLicense({
@@ -479,6 +482,7 @@ async function startServer(): Promise<void> {
               ? `${String(req.body?.customerName || 'Penyewa').trim()} #${idx + 1}`
               : String(req.body?.customerName || 'Penyewa ReelsCutter'),
           customerContact: req.body?.customerContact ? String(req.body.customerContact) : undefined,
+          customKey: customKey || undefined,
           plan,
           durationDays,
           dailyLimit,

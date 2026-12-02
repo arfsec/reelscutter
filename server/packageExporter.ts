@@ -2038,6 +2038,344 @@ if ($method === 'POST' && $route === '/api/integration/licenses/issue') {
   sendJson(201, ['license' => $rec]);
 }
 
+function requireStudioUserOrAdminPhp(array $store, string $queryToken = ''): void {
+  $token = $queryToken !== '' ? trim($queryToken) : extractBearerOrCustomToken('X-License-Token');
+  if ($token === '') {
+    $token = extractBearerOrCustomToken('X-Admin-Token');
+  }
+  if ($token === '') {
+    sendJson(401, ['error' => 'Sesi lisensi tidak ditemukan. Silakan masuk ulang.']);
+  }
+  $payload = verifyToken($token, (string)$store['sessionSecret']);
+  if ($payload === null) {
+    sendJson(401, ['error' => 'Sesi berakhir atau tidak valid. Silakan masuk ulang.']);
+  }
+  $role = (string)($payload['role'] ?? '');
+  if ($role === 'admin') {
+    return;
+  }
+  if ($role === 'license') {
+    $licId = (string)($payload['licenseId'] ?? '');
+    foreach ($store['licenses'] as $lic) {
+      if (($lic['id'] ?? '') === $licId) {
+        if (($lic['status'] ?? '') !== 'active') {
+          sendJson(401, ['error' => 'Lisensi tidak aktif: ' . ($lic['status'] ?? 'expired')]);
+        }
+        if (empty($lic['boundDeviceId']) || $lic['boundDeviceId'] !== ($payload['deviceId'] ?? '')) {
+          sendJson(401, ['error' => 'Perangkat telah direset admin. Silakan aktifkan ulang key.']);
+        }
+        return;
+      }
+    }
+    sendJson(401, ['error' => 'Kunci lisensi tidak ditemukan atau sudah dihapus admin.']);
+  }
+  sendJson(401, ['error' => 'Token akses tidak sah.']);
+}
+
+function validateSafeFbUrlPhp(string $rawUrl): string {
+  $trimmed = trim($rawUrl);
+  $parsed = @parse_url($trimmed);
+  if (!is_array($parsed) || empty($parsed['scheme']) || empty($parsed['host'])) {
+    sendJson(400, ['error' => 'Format tautan Facebook tidak valid.']);
+  }
+  $scheme = strtolower((string)$parsed['scheme']);
+  if ($scheme !== 'https' && $scheme !== 'http') {
+    sendJson(400, ['error' => 'Protokol tautan harus HTTP atau HTTPS.']);
+  }
+  $host = strtolower((string)$parsed['host']);
+  if ($host === 'localhost' || filter_var($host, FILTER_VALIDATE_IP) !== false) {
+    sendJson(400, ['error' => 'Host URL tidak diizinkan. Gunakan tautan resmi Facebook.']);
+  }
+  $allowed = ['facebook.com', 'fb.watch', 'fb.com', 'fbcdn.net', 'fbsbx.com'];
+  $okHost = false;
+  foreach ($allowed as $suffix) {
+    if ($host === $suffix || substr($host, -strlen('.' . $suffix)) === '.' . $suffix) {
+      $okHost = true;
+      break;
+    }
+  }
+  if (!$okHost) {
+    sendJson(400, ['error' => 'Hanya tautan resmi Facebook (facebook.com, fb.watch, fbcdn.net) yang didukung.']);
+  }
+  $ips = @gethostbynamel($host);
+  if (!is_array($ips) || count($ips) === 0) {
+    sendJson(400, ['error' => 'Domain Facebook tidak dapat dijangkau dari server saat ini.']);
+  }
+  foreach ($ips as $ip) {
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+      sendJson(400, ['error' => 'Tujuan jaringan terblokir demi keamanan.']);
+    }
+  }
+  return $trimmed;
+}
+
+function resolveRelativeUrlPhp(string $location, string $base): string {
+  if (preg_match('/^https?:\\/\\//i', $location)) {
+    return $location;
+  }
+  $p = @parse_url($base);
+  $scheme = $p['scheme'] ?? 'https';
+  $host = $p['host'] ?? 'www.facebook.com';
+  $port = isset($p['port']) ? ':' . $p['port'] : '';
+  if (strpos($location, '//') === 0) {
+    return $scheme . ':' . $location;
+  }
+  if (strpos($location, '/') === 0) {
+    return $scheme . '://' . $host . $port . $location;
+  }
+  $path = $p['path'] ?? '/';
+  $dir = preg_replace('#/[^/]*$#', '/', $path);
+  return $scheme . '://' . $host . $port . $dir . $location;
+}
+
+function httpGetFbPhp(string $initialUrl, int $maxRedirects = 6): array {
+  $currentUrl = $initialUrl;
+  $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  for ($i = 0; $i <= $maxRedirects; $i++) {
+    validateSafeFbUrlPhp($currentUrl);
+    if (function_exists('curl_init')) {
+      $ch = curl_init($currentUrl);
+      $respHeaders = [];
+      curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+      curl_setopt($ch, CURLOPT_HEADER, false);
+      curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+      curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+      curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+      curl_setopt($ch, CURLOPT_ENCODING, '');
+      curl_setopt($ch, CURLOPT_HTTPHEADER, [
+        'User-Agent: ' . $ua,
+        'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language: en-US,en;q=0.9,id;q=0.8',
+        'Sec-Fetch-Dest: document',
+        'Sec-Fetch-Mode: navigate',
+        'Sec-Fetch-Site: none',
+        'Sec-Fetch-User: ?1',
+        'Upgrade-Insecure-Requests: 1',
+      ]);
+      curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($chHandle, $headerLine) use (&$respHeaders) {
+        $parts = explode(':', $headerLine, 2);
+        if (count($parts) === 2) {
+          $respHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+        }
+        return strlen($headerLine);
+      });
+      $body = curl_exec($ch);
+      $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+      curl_close($ch);
+      if ($status >= 300 && $status < 400 && !empty($respHeaders['location'])) {
+        $currentUrl = resolveRelativeUrlPhp($respHeaders['location'], $currentUrl);
+        continue;
+      }
+      return [
+        'status' => $status,
+        'body' => is_string($body) ? $body : '',
+        'finalUrl' => $currentUrl,
+      ];
+    }
+
+    $ctx = stream_context_create([
+      'http' => [
+        'method' => 'GET',
+        'timeout' => 20,
+        'follow_location' => 0,
+        'ignore_errors' => true,
+        'header' => "User-Agent: $ua\\r\\nAccept: text/html,application/xhtml+xml\\r\\nAccept-Language: en-US,en;q=0.9,id;q=0.8\\r\\n",
+      ],
+    ]);
+    $body = @file_get_contents($currentUrl, false, $ctx);
+    $status = 0;
+    $location = '';
+    if (isset($http_response_header) && is_array($http_response_header)) {
+      foreach ($http_response_header as $line) {
+        if (preg_match('/^HTTP\\/[0-9.]+\\s+(\\d+)/i', $line, $m)) {
+          $status = (int)$m[1];
+        }
+        if (stripos($line, 'Location:') === 0) {
+          $location = trim(substr($line, 9));
+        }
+      }
+    }
+    if ($status >= 300 && $status < 400 && $location !== '') {
+      $currentUrl = resolveRelativeUrlPhp($location, $currentUrl);
+      continue;
+    }
+    return [
+      'status' => $status,
+      'body' => is_string($body) ? $body : '',
+      'finalUrl' => $currentUrl,
+    ];
+  }
+  return ['status' => 0, 'body' => '', 'finalUrl' => $currentUrl];
+}
+
+function unescapeFbStringPhp(string $raw): string {
+  $bs = chr(92);
+  $replaced = str_replace(
+    [$bs . 'u0025', $bs . 'u0026', $bs . 'u003C', $bs . 'u003E', $bs . 'u002F', $bs . '/', '&amp;', '&quot;'],
+    ['%', '&', '<', '>', '/', '/', '&', '"'],
+    $raw
+  );
+  return html_entity_decode($replaced, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+}
+
+function extractMediaUrlFromHtmlPhp(string $html): string {
+  $patterns = [
+    '/"browser_native_hd_url"\\s*:\\s*"([^"]+)"/',
+    '/"playable_url_quality_hd"\\s*:\\s*"([^"]+)"/',
+    '/"hd_src_no_ratelimit"\\s*:\\s*"([^"]+)"/',
+    '/"hd_src"\\s*:\\s*"([^"]+)"/',
+    '/"browser_native_sd_url"\\s*:\\s*"([^"]+)"/',
+    '/"playable_url"\\s*:\\s*"([^"]+)"/',
+    '/"sd_src_no_ratelimit"\\s*:\\s*"([^"]+)"/',
+    '/"sd_src"\\s*:\\s*"([^"]+)"/',
+    '/<meta[^>]+property=["\\x27]og:video(?::url)?["\\x27][^>]+content=["\\x27]([^"\\x27]+)["\\x27]/i',
+    '/<meta[^>]+content=["\\x27]([^"\\x27]+)["\\x27][^>]+property=["\\x27]og:video(?::url)?["\\x27]/i',
+    '/<BaseURL>([^<]+\\.mp4[^<]*)<\\/BaseURL>/i',
+  ];
+  foreach ($patterns as $pat) {
+    if (preg_match($pat, $html, $m) && !empty($m[1])) {
+      $candidate = trim(unescapeFbStringPhp($m[1]));
+      if (stripos($candidate, 'http://') === 0 || stripos($candidate, 'https://') === 0) {
+        return $candidate;
+      }
+    }
+  }
+  return '';
+}
+
+function replaceUrlHostPhp(string $url, string $newHost): string {
+  $p = @parse_url($url);
+  if (!is_array($p) || empty($p['host'])) return $url;
+  $scheme = $p['scheme'] ?? 'https';
+  $path = $p['path'] ?? '/';
+  $query = isset($p['query']) ? '?' . $p['query'] : '';
+  return $scheme . '://' . $newHost . $path . $query;
+}
+
+if ($method === 'POST' && $route === '/api/probe-facebook') {
+  requireStudioUserOrAdminPhp($store);
+  $body = getJsonBody();
+  $rawUrl = trim((string)($body['url'] ?? ''));
+  if ($rawUrl === '') {
+    sendJson(400, ['error' => 'Masukkan tautan Facebook Reels atau Video terlebih dahulu.']);
+  }
+  $safeUrl = validateSafeFbUrlPhp($rawUrl);
+  $candidates = [
+    $safeUrl,
+    'https://www.facebook.com/plugins/video.php?href=' . urlencode($safeUrl),
+    replaceUrlHostPhp($safeUrl, 'm.facebook.com'),
+    replaceUrlHostPhp($safeUrl, 'mbasic.facebook.com'),
+  ];
+
+  $bestHtml = '';
+  $videoUrl = '';
+  for ($idx = 0; $idx < count($candidates); $idx++) {
+    $target = $candidates[$idx];
+    $res = httpGetFbPhp($target);
+    if ($idx === 0 && !empty($res['finalUrl']) && $res['finalUrl'] !== $safeUrl) {
+      array_splice($candidates, 1, 0, ['https://www.facebook.com/plugins/video.php?href=' . urlencode($res['finalUrl'])]);
+    }
+    if ($res['status'] >= 200 && $res['status'] < 400 && strlen($res['body']) > 400) {
+      if ($bestHtml === '') $bestHtml = $res['body'];
+      $found = extractMediaUrlFromHtmlPhp($res['body']);
+      if ($found !== '') {
+        $bestHtml = $res['body'];
+        $videoUrl = $found;
+        break;
+      }
+    }
+  }
+
+  if ($bestHtml === '') {
+    sendJson(400, ['error' => 'Gagal mengambil halaman Facebook. Pastikan video bersifat publik atau gunakan Upload Lokal.']);
+  }
+  if ($videoUrl === '') {
+    sendJson(400, ['error' => 'Stream video tidak ditemukan pada tautan tersebut (kemungkinan video privat atau perlu login Facebook). Gunakan tab Upload Lokal jika video privat.']);
+  }
+
+  validateSafeFbUrlPhp($videoUrl);
+
+  $title = 'Facebook Reels Video';
+  if (
+    preg_match('/<meta[^>]+property=["\\x27]og:title["\\x27][^>]+content=["\\x27]([^"\\x27]+)["\\x27]/i', $bestHtml, $tm) ||
+    preg_match('/<title[^>]*>([^<]+)<\\/title>/i', $bestHtml, $tm)
+  ) {
+    $cleaned = trim((string)preg_replace('/\\s*\\|\\s*Facebook\\s*$/i', '', html_entity_decode($tm[1], ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+    if ($cleaned !== '' && strtolower($cleaned) !== 'facebook' && stripos($cleaned, 'log in') === false) {
+      $title = substr($cleaned, 0, 120);
+    }
+  }
+
+  $thumbnailUrl = null;
+  if (preg_match('/<meta[^>]+property=["\\x27]og:image["\\x27][^>]+content=["\\x27]([^"\\x27]+)["\\x27]/i', $bestHtml, $im)) {
+    $thumbnailUrl = html_entity_decode($im[1], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+  }
+
+  sendJson(200, [
+    'title' => $title,
+    'thumbnailUrl' => $thumbnailUrl,
+    'videoUrl' => $videoUrl,
+    'ready' => true,
+  ]);
+}
+
+if ($method === 'GET' && $route === '/api/fb-proxy') {
+  $qToken = isset($_GET['token']) ? (string)$_GET['token'] : '';
+  requireStudioUserOrAdminPhp($store, $qToken);
+  $mediaUrl = isset($_GET['url']) ? (string)$_GET['url'] : '';
+  if ($mediaUrl === '') {
+    sendJson(400, ['error' => 'Parameter url video wajib diisi.']);
+  }
+  $safeMediaUrl = validateSafeFbUrlPhp($mediaUrl);
+  @set_time_limit(300);
+
+  if (function_exists('curl_init')) {
+    if (function_exists('header_remove')) {
+      @header_remove('Content-Type');
+    }
+    header('Content-Type: video/mp4');
+    header('Cache-Control: no-store');
+
+    $ch = curl_init($safeMediaUrl);
+    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+    curl_setopt($ch, CURLOPT_MAXREDIRS, 5);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 240);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
+    $reqHeaders = [
+      'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    ];
+    $range = getHeaderValue('Range');
+    if ($range !== '') {
+      $reqHeaders[] = 'Range: ' . $range;
+    }
+    curl_setopt($ch, CURLOPT_HTTPHEADER, $reqHeaders);
+    curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($chHandle, $line) {
+      if (stripos($line, 'HTTP/') === 0 && strpos($line, '206') !== false) {
+        http_response_code(206);
+      }
+      foreach (['content-type:', 'content-length:', 'content-range:', 'accept-ranges:'] as $prefix) {
+        if (stripos($line, $prefix) === 0) {
+          header(trim($line));
+        }
+      }
+      return strlen($line);
+    });
+    curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($chHandle, $chunk) {
+      echo $chunk;
+      if (function_exists('ob_get_level') && ob_get_level() > 0) {
+        @ob_flush();
+      }
+      flush();
+      return strlen($chunk);
+    });
+    curl_exec($ch);
+    curl_close($ch);
+    exit;
+  }
+
+  sendJson(500, ['error' => 'Hosting PHP membutuhkan ekstensi cURL untuk mengunduh stream Facebook.']);
+}
+
 sendJson(404, ['error' => 'Endpoint tidak ditemukan.']);
 `;
 

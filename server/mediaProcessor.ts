@@ -95,9 +95,9 @@ export function resolveSafeJobPath(jobId: string, ...subPaths: string[]): string
 
 async function safeFetchWithRedirects(
   initialUrl: URL,
-  maxRedirects = 5,
+  maxRedirects = 6,
   timeoutMs = 25000
-): Promise<Response> {
+): Promise<{ response: Response; finalUrl: URL }> {
   let currentUrl = initialUrl;
   for (let i = 0; i <= maxRedirects; i++) {
     await validateSafeFacebookOrCdnUrl(currentUrl.toString());
@@ -108,9 +108,12 @@ async function safeFetchWithRedirects(
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,video/mp4,*/*;q=0.8',
-        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Accept-Language': 'en-US,en;q=0.9,id;q=0.8',
+        'Sec-Fetch-Dest': 'document',
         'Sec-Fetch-Mode': 'navigate',
         'Sec-Fetch-Site': 'none',
+        'Sec-Fetch-User': '?1',
+        'Upgrade-Insecure-Requests': '1',
       },
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -124,7 +127,7 @@ async function safeFetchWithRedirects(
       continue;
     }
 
-    return response;
+    return { response, finalUrl: currentUrl };
   }
   throw new Error('Terlalu banyak pengalihan URL dari Facebook.');
 }
@@ -152,49 +155,7 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)));
 }
 
-export async function extractFacebookVideoInfo(rawUrl: string): Promise<{
-  title: string;
-  videoUrl: string;
-  thumbnailUrl?: string;
-}> {
-  const safeUrl = await validateSafeFacebookOrCdnUrl(rawUrl);
-
-  const candidatesToFetch: URL[] = [safeUrl];
-  if (safeUrl.hostname !== 'mbasic.facebook.com') {
-    const mbasicUrl = new URL(safeUrl.toString());
-    mbasicUrl.hostname = 'mbasic.facebook.com';
-    candidatesToFetch.push(mbasicUrl);
-  }
-
-  let htmlContent = '';
-  for (const targetUrl of candidatesToFetch) {
-    try {
-      const resp = await safeFetchWithRedirects(targetUrl);
-      if (resp.ok) {
-        const text = await resp.text();
-        if (text && text.length > 500) {
-          htmlContent = text;
-          // Check if video URL markers exist in this HTML
-          if (
-            /browser_native_hd_url|browser_native_sd_url|playable_url|hd_src|sd_src|og:video/i.test(
-              text
-            )
-          ) {
-            break;
-          }
-        }
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-
-  if (!htmlContent) {
-    throw new Error(
-      'Gagal mengambil halaman Facebook. Pastikan video bersifat publik atau gunakan tab Upload File Lokal.'
-    );
-  }
-
+function extractMediaUrlFromHtml(htmlContent: string): string | null {
   const patterns = [
     /"browser_native_hd_url"\s*:\s*"([^"]+)"/,
     /"playable_url_quality_hd"\s*:\s*"([^"]+)"/,
@@ -206,23 +167,84 @@ export async function extractFacebookVideoInfo(rawUrl: string): Promise<{
     /"sd_src"\s*:\s*"([^"]+)"/,
     /<meta\s+property="og:video(?::url)?"\s+content="([^"]+)"/i,
     /<meta\s+content="([^"]+)"\s+property="og:video(?::url)?"/i,
+    /<BaseURL>([^<]+\.mp4[^<]*)<\/BaseURL>/i,
   ];
 
-  let extractedMediaUrl: string | null = null;
   for (const pattern of patterns) {
     const match = htmlContent.match(pattern);
     if (match && match[1]) {
-      const candidate = unescapeFbString(match[1]);
+      const candidate = decodeHtmlEntities(unescapeFbString(match[1]));
       if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
-        extractedMediaUrl = candidate;
-        break;
+        return candidate;
       }
     }
+  }
+  return null;
+}
+
+export async function extractFacebookVideoInfo(rawUrl: string): Promise<{
+  title: string;
+  videoUrl: string;
+  thumbnailUrl?: string;
+}> {
+  const safeUrl = await validateSafeFacebookOrCdnUrl(rawUrl);
+
+  const candidatesToFetch: URL[] = [safeUrl];
+  const pluginUrl = new URL('https://www.facebook.com/plugins/video.php');
+  pluginUrl.searchParams.set('href', safeUrl.toString());
+  candidatesToFetch.push(pluginUrl);
+
+  if (safeUrl.hostname !== 'm.facebook.com') {
+    const mUrl = new URL(safeUrl.toString());
+    mUrl.hostname = 'm.facebook.com';
+    candidatesToFetch.push(mUrl);
+  }
+  if (safeUrl.hostname !== 'mbasic.facebook.com') {
+    const mbasicUrl = new URL(safeUrl.toString());
+    mbasicUrl.hostname = 'mbasic.facebook.com';
+    candidatesToFetch.push(mbasicUrl);
+  }
+
+  let bestHtml = '';
+  let extractedMediaUrl: string | null = null;
+  let canonicalUrl = safeUrl;
+
+  for (let idx = 0; idx < candidatesToFetch.length; idx++) {
+    const targetUrl = candidatesToFetch[idx];
+    try {
+      const { response: resp, finalUrl } = await safeFetchWithRedirects(targetUrl);
+      if (idx === 0 && finalUrl.toString() !== safeUrl.toString()) {
+        canonicalUrl = finalUrl;
+        const canonicalPlugin = new URL('https://www.facebook.com/plugins/video.php');
+        canonicalPlugin.searchParams.set('href', canonicalUrl.toString());
+        candidatesToFetch.splice(1, 0, canonicalPlugin);
+      }
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text && text.length > 400) {
+          if (!bestHtml) bestHtml = text;
+          const foundUrl = extractMediaUrlFromHtml(text);
+          if (foundUrl) {
+            bestHtml = text;
+            extractedMediaUrl = foundUrl;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  if (!bestHtml) {
+    throw new Error(
+      'Gagal mengambil halaman Facebook. Pastikan video bersifat publik atau gunakan tab Upload Lokal.'
+    );
   }
 
   if (!extractedMediaUrl) {
     throw new Error(
-      'Stream video tidak ditemukan pada tautan tersebut (kemungkinan video privat, butuh login Facebook, atau pembatasan regional). Anda dapat mengunduh file MP4 secara manual lalu memprosesnya melalui tab "Upload File Lokal".'
+      'Stream video tidak ditemukan pada tautan tersebut (kemungkinan video privat, butuh login Facebook, atau pembatasan regional). Anda dapat mengunduh file MP4 secara manual lalu memprosesnya melalui tab "Upload Lokal".'
     );
   }
 
@@ -231,17 +253,21 @@ export async function extractFacebookVideoInfo(rawUrl: string): Promise<{
 
   let title = 'Facebook Reels Video';
   const ogTitleMatch =
-    htmlContent.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) ||
-    htmlContent.match(/<title[^>]*>([^<]+)<\/title>/i);
+    bestHtml.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i) ||
+    bestHtml.match(/<title[^>]*>([^<]+)<\/title>/i);
   if (ogTitleMatch && ogTitleMatch[1]) {
     const cleaned = decodeHtmlEntities(ogTitleMatch[1]).replace(/\s*\|\s*Facebook\s*$/i, '').trim();
-    if (cleaned && !cleaned.toLowerCase().includes('log in')) {
+    if (
+      cleaned &&
+      cleaned.toLowerCase() !== 'facebook' &&
+      !cleaned.toLowerCase().includes('log in')
+    ) {
       title = cleaned.slice(0, 120);
     }
   }
 
   let thumbnailUrl: string | undefined;
-  const ogImageMatch = htmlContent.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
+  const ogImageMatch = bestHtml.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
   if (ogImageMatch && ogImageMatch[1]) {
     thumbnailUrl = decodeHtmlEntities(ogImageMatch[1]);
   }
@@ -255,7 +281,7 @@ export async function downloadMediaStream(
   onProgress: (pct: number, downloadedMb: number) => void
 ): Promise<void> {
   const safeUrl = await validateSafeFacebookOrCdnUrl(mediaUrl);
-  const response = await safeFetchWithRedirects(safeUrl, 5, 600000);
+  const { response } = await safeFetchWithRedirects(safeUrl, 5, 600000);
   if (!response.ok || !response.body) {
     throw new Error(`Gagal mengunduh file video dari server Facebook (HTTP ${response.status}).`);
   }

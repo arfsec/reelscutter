@@ -189,14 +189,92 @@ async function createDemoBlob(): Promise<{ file: File; duration: number; title: 
   };
 }
 
+export async function fetchFacebookVideoFile(params: {
+  proxyUrl: string;
+  directUrl?: string;
+  title: string;
+  token: string;
+  onProgress: (loadedMb: number, pct: number) => void;
+}): Promise<File> {
+  const fetchStream = async (targetUrl: string, withAuthHeaders: boolean): Promise<Response> => {
+    return fetch(targetUrl, {
+      headers: withAuthHeaders
+        ? {
+            Authorization: `Bearer ${params.token}`,
+            'X-License-Token': params.token,
+          }
+        : undefined,
+    });
+  };
+
+  let resp = await fetchStream(params.proxyUrl, true);
+  let ct = (resp.headers.get('content-type') || '').toLowerCase();
+  if ((!resp.ok || ct.includes('application/json') || ct.includes('text/html')) && params.directUrl) {
+    try {
+      const directResp = await fetchStream(params.directUrl, false);
+      const directCt = (directResp.headers.get('content-type') || '').toLowerCase();
+      if (directResp.ok && !directCt.includes('text/html') && !directCt.includes('application/json')) {
+        resp = directResp;
+        ct = directCt;
+      }
+    } catch {
+      // keep proxy response for error message
+    }
+  }
+
+  if (!resp.ok) {
+    let errMsg = `Gagal mengunduh video Facebook (HTTP ${resp.status}).`;
+    if (ct.includes('application/json')) {
+      try {
+        const j = (await resp.json()) as { error?: string };
+        if (j?.error) errMsg = j.error;
+      } catch {
+        // ignore
+      }
+    }
+    throw new Error(errMsg);
+  }
+  if (ct.includes('text/html') || ct.includes('application/json')) {
+    throw new Error('Server mengembalikan respons bukan video MP4. Coba ulangi atau gunakan Upload Lokal.');
+  }
+
+  const totalBytes = Number(resp.headers.get('content-length') || 0);
+  if (!resp.body) {
+    const blob = await resp.blob();
+    return new File([blob], `${params.title.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'fb_reels'}.mp4`, {
+      type: blob.type || 'video/mp4',
+    });
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: BlobPart[] = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
+      params.onProgress(loaded / (1024 * 1024), pct);
+    }
+  }
+
+  const blob = new Blob(chunks, { type: 'video/mp4' });
+  const safeBase = params.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'fb_reels';
+  return new File([blob], `${safeBase}.mp4`, { type: 'video/mp4' });
+}
+
 export async function runBrowserLocalVideoJob(params: {
   sourceType: SourceType;
   videoFile: File | null;
   watermarkLogoFile: File | null;
   config: PipelineConfig;
+  existingJobId?: string;
+  sourceTitle?: string;
   onJobUpdate: (job: VideoJob) => void;
 }): Promise<VideoJob> {
-  const jobId = `local-${Date.now()}`;
+  const jobId = params.existingJobId || `local-${Date.now()}`;
   const createdAt = new Date().toISOString();
 
   const makeBaseJob = (patch: Partial<VideoJob>): VideoJob => ({
@@ -211,7 +289,10 @@ export async function runBrowserLocalVideoJob(params: {
   });
 
   let inputFile = params.videoFile;
-  let sourceTitle = inputFile?.name.replace(/\.[^.]+$/, '') || 'Video ReelsCutter';
+  let sourceTitle =
+    params.sourceTitle?.trim() ||
+    inputFile?.name.replace(/\.[^.]+$/, '') ||
+    'Video ReelsCutter';
 
   if (params.sourceType === 'demo') {
     params.onJobUpdate(
@@ -334,13 +415,28 @@ export async function runBrowserLocalVideoJob(params: {
 
       await new Promise<void>((resolve) => {
         let rafId = 0;
+        let finished = false;
+        const finishSegment = () => {
+          if (finished) return;
+          finished = true;
+          video.pause();
+          video.removeEventListener('ended', finishSegment);
+          cancelAnimationFrame(rafId);
+          window.clearInterval(guardTimer);
+          resolve();
+        };
+        video.addEventListener('ended', finishSegment);
+        const guardTimer = window.setInterval(() => {
+          if (video.currentTime >= endTime - 0.05 || video.ended) {
+            finishSegment();
+          }
+        }, 200);
         const pump = () => {
+          if (finished) return;
           ctx.drawImage(video, 0, 0, width, height);
           drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
           if (video.currentTime >= endTime - 0.05 || video.ended) {
-            video.pause();
-            cancelAnimationFrame(rafId);
-            resolve();
+            finishSegment();
             return;
           }
           rafId = requestAnimationFrame(pump);

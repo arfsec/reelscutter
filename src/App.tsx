@@ -47,7 +47,10 @@ import {
   licenseUrl,
   parseJsonSafe,
 } from './utils/apiBase';
-import { runBrowserLocalVideoJob } from './utils/browserVideoProcessor';
+import {
+  fetchFacebookVideoFile,
+  runBrowserLocalVideoJob,
+} from './utils/browserVideoProcessor';
 
 function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds));
@@ -555,27 +558,36 @@ export default function App() {
       setProbeError('Tempelkan tautan Facebook Reels atau Video terlebih dahulu.');
       return;
     }
-    if (!hasVideoBackendServer()) {
-      setProbeError(
-        'Pemeriksaan tautan Facebook membutuhkan Server Node.js terpisah. Gunakan tab Upload Lokal atau Simulasi Demo untuk memproses langsung di perangkat.'
-      );
-      return;
-    }
     setProbingFb(true);
     try {
-      const resp = await fetch(apiUrl('/api/probe-facebook'), {
+      const probeEndpoint = hasVideoBackendServer()
+        ? apiUrl('/api/probe-facebook')
+        : licenseUrl('/api/probe-facebook');
+      const resp = await fetch(probeEndpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${activeStudioBearer}`,
+          ...(licenseToken ? { 'X-License-Token': licenseToken } : {}),
+          ...(adminToken && !licenseToken ? { 'X-Admin-Token': adminToken } : {}),
         },
         body: JSON.stringify({ url: facebookUrl.trim() }),
       });
-      const data = (await resp.json()) as {
+      if (resp.status === 401 && licenseToken) {
+        const errData = await parseJsonSafe<{ error?: string }>(resp).catch(() => ({
+          error: undefined,
+        }));
+        setLicenseToken(null);
+        setLicenseSession(null);
+        setProbeError(errData.error || 'Sesi lisensi berakhir. Silakan aktifkan ulang key.');
+        return;
+      }
+      const data = await parseJsonSafe<{
         title?: string;
         thumbnailUrl?: string;
+        videoUrl?: string;
         error?: string;
-      };
+      }>(resp);
       if (!resp.ok) {
         setProbeError(data.error || 'Tautan Facebook tidak dapat dibaca.');
         return;
@@ -584,8 +596,12 @@ export default function App() {
         title: data.title || 'Video Facebook Reels',
         thumbnailUrl: data.thumbnailUrl,
       });
-    } catch {
-      setProbeError('Gagal menghubungi server untuk memeriksa tautan.');
+    } catch (err) {
+      setProbeError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Gagal menghubungi server untuk memeriksa tautan.'
+      );
     } finally {
       setProbingFb(false);
     }
@@ -608,13 +624,6 @@ export default function App() {
     setSubmitting(true);
     try {
       if (!hasVideoBackendServer()) {
-        if (sourceType === 'facebook') {
-          setSubmitError(
-            'Unduh link Facebook membutuhkan URL Server Node.js terpisah. Silakan pilih tab Upload Lokal (video dari HP) atau Simulasi Demo.'
-          );
-          return;
-        }
-
         if (licenseToken) {
           const consumeResp = await fetch(licenseUrl('/api/license/consume'), {
             method: 'POST',
@@ -645,6 +654,7 @@ export default function App() {
 
         const localConfig = {
           sourceType,
+          ...(sourceType === 'facebook' ? { facebookUrl: facebookUrl.trim() } : {}),
           autoCut,
           cutIntervalMinutes: cutIntervalSeconds / 60,
           cutIntervalSeconds,
@@ -659,23 +669,176 @@ export default function App() {
           partTitleOverlayText: partTitleOverlayText.trim() || undefined,
         };
 
-        const finishedJob = await runBrowserLocalVideoJob({
-          sourceType,
-          videoFile,
-          watermarkLogoFile,
-          config: localConfig,
-          onJobUpdate: (updatedJob) => {
-            setActiveJobId(updatedJob.id);
-            setJobs((prev) => {
-              const exists = prev.some((j) => j.id === updatedJob.id);
-              return exists
-                ? prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
-                : [updatedJob, ...prev];
+        let localVideoFile: File | null = videoFile;
+        let fbLocalJobId: string | undefined;
+        let fbTitle: string | undefined;
+        const localCreatedAt = new Date().toISOString();
+
+        const emitLocalJob = (jobId: string, patch: Partial<VideoJob>) => {
+          const nextJob: VideoJob = {
+            id: jobId,
+            createdAt: localCreatedAt,
+            status: 'downloading',
+            progress: 4,
+            stepLabel: 'Menyiapkan video...',
+            config: localConfig,
+            segments: [],
+            ...patch,
+          };
+          setActiveJobId(jobId);
+          setJobs((prev) => {
+            const exists = prev.some((j) => j.id === jobId);
+            return exists ? prev.map((j) => (j.id === jobId ? nextJob : j)) : [nextJob, ...prev];
+          });
+        };
+
+        if (sourceType === 'facebook') {
+          const jobId = `local-${Date.now()}`;
+          fbLocalJobId = jobId;
+          emitLocalJob(jobId, {
+            status: 'downloading',
+            progress: 4,
+            stepLabel: 'Mengambil link video HD dari Facebook...',
+          });
+
+          try {
+            const probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeStudioBearer}`,
+                ...(licenseToken ? { 'X-License-Token': licenseToken } : {}),
+                ...(adminToken && !licenseToken ? { 'X-Admin-Token': adminToken } : {}),
+              },
+              body: JSON.stringify({ url: facebookUrl.trim() }),
             });
-          },
-        });
-        if (finishedJob.segments.length > 0) {
-          setSelectedSegmentIndex(finishedJob.segments[0].index);
+            if (probeResp.status === 401 && licenseToken) {
+              const errData = await parseJsonSafe<{ error?: string }>(probeResp).catch(() => ({
+                error: undefined,
+              }));
+              setLicenseToken(null);
+              setLicenseSession(null);
+              setSubmitError(errData.error || 'Sesi lisensi berakhir.');
+              return;
+            }
+            const probeData = await parseJsonSafe<{
+              title?: string;
+              thumbnailUrl?: string;
+              videoUrl?: string;
+              error?: string;
+            }>(probeResp);
+            if (!probeResp.ok || !probeData.videoUrl) {
+              const msg =
+                probeData.error || 'Stream video Facebook tidak ditemukan atau bersifat privat.';
+              emitLocalJob(jobId, {
+                status: 'error',
+                progress: 0,
+                stepLabel: 'Gagal mengambil tautan video Facebook',
+                errorMessage: msg,
+              });
+              setSubmitError(msg);
+              return;
+            }
+
+            fbTitle = probeData.title || 'Video Facebook Reels';
+            setFbPreview({
+              title: fbTitle,
+              thumbnailUrl: probeData.thumbnailUrl,
+            });
+            emitLocalJob(jobId, {
+              status: 'downloading',
+              progress: 8,
+              stepLabel: 'Mengunduh video Facebook...',
+              metadata: {
+                title: fbTitle,
+                duration: 0,
+                width: 720,
+                height: 1280,
+                hasAudio: true,
+                audioChannels: 2,
+                estimatedSegments: 1,
+              },
+            });
+
+            const proxyBase = licenseUrl('/api/fb-proxy');
+            const sep = proxyBase.includes('?') ? '&' : '?';
+            const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(activeStudioBearer)}`;
+
+            localVideoFile = await fetchFacebookVideoFile({
+              proxyUrl,
+              directUrl: probeData.videoUrl,
+              title: fbTitle,
+              token: activeStudioBearer,
+              onProgress: (loadedMb, pct) => {
+                const mappedProgress =
+                  pct >= 0 ? Math.min(15, 8 + Math.round((pct / 100) * 7)) : 12;
+                emitLocalJob(jobId, {
+                  status: 'downloading',
+                  progress: mappedProgress,
+                  stepLabel: `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`,
+                  metadata: {
+                    title: fbTitle!,
+                    duration: 0,
+                    width: 720,
+                    height: 1280,
+                    hasAudio: true,
+                    audioChannels: 2,
+                    estimatedSegments: 1,
+                  },
+                });
+              },
+            });
+          } catch (fbErr) {
+            const msg =
+              fbErr instanceof Error && fbErr.message
+                ? fbErr.message
+                : 'Gagal mengunduh video dari Facebook.';
+            emitLocalJob(jobId, {
+              status: 'error',
+              progress: 0,
+              stepLabel: 'Gagal mengunduh video Facebook',
+              errorMessage: msg,
+            });
+            setSubmitError(msg);
+            return;
+          }
+        }
+
+        try {
+          const finishedJob = await runBrowserLocalVideoJob({
+            sourceType,
+            videoFile: localVideoFile,
+            watermarkLogoFile,
+            config: localConfig,
+            existingJobId: fbLocalJobId,
+            sourceTitle: fbTitle,
+            onJobUpdate: (updatedJob) => {
+              setActiveJobId(updatedJob.id);
+              setJobs((prev) => {
+                const exists = prev.some((j) => j.id === updatedJob.id);
+                return exists
+                  ? prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+                  : [updatedJob, ...prev];
+              });
+            },
+          });
+          if (finishedJob.segments.length > 0) {
+            setSelectedSegmentIndex(finishedJob.segments[0].index);
+          }
+        } catch (runErr) {
+          const msg =
+            runErr instanceof Error && runErr.message
+              ? runErr.message
+              : 'Pemrosesan video di perangkat gagal.';
+          if (fbLocalJobId) {
+            emitLocalJob(fbLocalJobId, {
+              status: 'error',
+              progress: 0,
+              stepLabel: 'Pemrosesan video gagal',
+              errorMessage: msg,
+            });
+          }
+          setSubmitError(msg);
         }
         return;
       }

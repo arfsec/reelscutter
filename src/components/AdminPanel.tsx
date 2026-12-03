@@ -89,8 +89,9 @@ jobs:
 
       - name: Configure Capacitor Android & Plugins
         run: |
-          npm install --legacy-peer-deps @capacitor/cli@^9.0.0 @capacitor/android@^9.0.0
-          npx cap add android || true
+          npm install --legacy-peer-deps @capacitor/cli@8.6.3 @capacitor/android@8.6.3
+          rm -rf android
+          npx cap add android
           npx cap sync android
           python3 - <<'PYEOF'
           import os, textwrap

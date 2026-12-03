@@ -72,6 +72,7 @@ interface CapacitorMediaSavePlugin {
     mimeType?: string;
     caption?: string;
   }) => Promise<{ launched?: string; activity?: string }>;
+  cleanupCutJob?: (opts: { jobId: string }) => Promise<{ cleaned?: boolean }>;
 }
 
 const MediaSave = registerPlugin<CapacitorMediaSavePlugin>('MediaSave');
@@ -784,6 +785,26 @@ export default function App() {
       setDownloadError(null);
       setDownloadNotice(null);
       try {
+        if (seg.nativeUri && isCapacitorNative()) {
+          const outName = filename.includes('.')
+            ? filename
+            : `${filename}${seg.filename.toLowerCase().endsWith('.webm') ? '.webm' : '.mp4'}`;
+          const mime = outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4';
+          setDownloadProgress({
+            key: keyMarker,
+            label: `Menyimpan ${outName} ke Galeri HP (Movies/ReelsCutter)...`,
+            pct: 75,
+          });
+          const savedRes = await MediaSave.saveVideoToGallery({
+            uri: seg.nativeUri,
+            filename: outName,
+            mimeType: mime,
+          });
+          setDownloadNotice(
+            `Tersimpan: ${savedRes?.location || `Galeri HP · Movies/ReelsCutter/${outName}`}`
+          );
+          return;
+        }
         const { blob, outName } = await fetchSegmentBlob(seg, filename, keyMarker);
         const savedAt = await saveBlobToUserDevice(blob, outName, keyMarker);
         setDownloadNotice(`Tersimpan: ${savedAt}`);
@@ -826,6 +847,28 @@ export default function App() {
       void copyTextToClipboard(seo.fullText, key);
 
       try {
+        if (seg.nativeUri && isCapacitorNative()) {
+          const outName = seo.filename.includes('.')
+            ? seo.filename
+            : `${seo.filename}${seg.filename.toLowerCase().endsWith('.webm') ? '.webm' : '.mp4'}`;
+          const mime = outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4';
+          setDownloadProgress({
+            key: uploadMarker,
+            label: `Membuka Upload Facebook Reels (${outName})...`,
+            pct: 80,
+          });
+          const res = await MediaSave.shareToFacebookReels({
+            uri: seg.nativeUri,
+            mimeType: mime,
+            caption: seo.fullText,
+          });
+          setDownloadNotice(
+            res?.launched === 'facebook-reels'
+              ? `Video ${outName} langsung dibuka di Facebook Upload Reels! Judul SEO sudah disalin ke clipboard.`
+              : `Video ${outName} dibuka ke Facebook! Pilih "Reels" lalu tempel judul SEO yang sudah disalin.`
+          );
+          return;
+        }
         const { blob, outName } = await fetchSegmentBlob(seg, seo.filename, uploadMarker);
         const mime =
           blob.type || (outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
@@ -1531,6 +1574,9 @@ export default function App() {
   const handleDeleteJob = async (jobId: string) => {
     if (!activeStudioBearer) return;
     if (!hasVideoBackendServer() || jobId.startsWith('local-')) {
+      if (isCapacitorNative() && MediaSave.cleanupCutJob) {
+        void MediaSave.cleanupCutJob({ jobId }).catch(() => undefined);
+      }
       setJobs((prev) => prev.filter((j) => j.id !== jobId));
       if (activeJobId === jobId) {
         setActiveJobId(null);
@@ -1914,7 +1960,7 @@ export default function App() {
                     <span className="text-xs text-slate-500 mt-1 tabular-nums">
                       {videoFile
                         ? `${formatBytes(videoFile.size)} · Klik untuk mengganti file`
-                        : 'MP4, MOV, WebM, MKV hingga 550 MB (cocok untuk video panjang atau privat)'}
+                        : 'MP4, MOV, WebM, MKV hingga 2 GB+ (cocok untuk video panjang 3+ jam)'}
                     </span>
                   </button>
                 </div>

@@ -59,7 +59,7 @@ if (!fs.existsSync(UPLOAD_STAGE_DIR)) {
 const upload = multer({
   dest: UPLOAD_STAGE_DIR,
   limits: {
-    fileSize: 800 * 1024 * 1024, // 800MB
+    fileSize: 2500 * 1024 * 1024, // 2.5GB for multi-hour 3h+ videos
     files: 2,
   },
   fileFilter: (_req, file, cb) => {

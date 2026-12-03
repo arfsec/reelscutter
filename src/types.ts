@@ -43,6 +43,7 @@ export interface VideoSegment {
   sizeBytes: number;
   streamUrl: string;
   downloadUrl: string;
+  nativeUri?: string;
 }
 
 export interface VideoMetadata {

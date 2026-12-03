@@ -299,7 +299,7 @@ export async function downloadMediaStream(
 
   let downloaded = 0;
   let lastReportAt = 0;
-  const MAX_BYTES = 800 * 1024 * 1024; // 800MB safety cap
+  const MAX_BYTES = 2500 * 1024 * 1024; // 2.5GB safety cap for 3+ hour videos
 
   try {
     while (true) {
@@ -308,7 +308,7 @@ export async function downloadMediaStream(
       if (value) {
         downloaded += value.byteLength;
         if (downloaded > MAX_BYTES) {
-          throw new Error('Ukuran video melebihi batas maksimal 800 MB.');
+          throw new Error('Ukuran video melebihi batas maksimal 2.5 GB.');
         }
         writer.write(Buffer.from(value));
         const now = Date.now();
@@ -377,18 +377,37 @@ export async function probeMedia(
   ]);
 
   const parsed = JSON.parse(stdout) as {
-    format?: { duration?: string };
+    format?: { duration?: string; tags?: Record<string, string> };
     streams?: Array<{
       codec_type?: string;
       width?: number;
       height?: number;
       channels?: number;
+      duration?: string;
+      tags?: Record<string, string>;
     }>;
+  };
+
+  const parseTagDuration = (tags?: Record<string, string>): number => {
+    if (!tags) return 0;
+    const raw = tags.DURATION || tags.duration || '';
+    const m = raw.match(/^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/);
+    if (!m) return 0;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
   };
 
   const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
   const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
-  const duration = Math.max(1, Number(parsed.format?.duration || 0));
+  const rawDur =
+    Number(parsed.format?.duration || 0) ||
+    Number(videoStream?.duration || 0) ||
+    Number(audioStream?.duration || 0) ||
+    parseTagDuration(videoStream?.tags) ||
+    parseTagDuration(parsed.format?.tags);
+  if (!Number.isFinite(rawDur) || rawDur <= 0) {
+    throw new Error('Gagal membaca durasi asli video. Pastikan file video lengkap dan tidak rusak.');
+  }
+  const duration = rawDur;
   const width = videoStream?.width || 720;
   const height = videoStream?.height || 1280;
   const hasAudio = Boolean(audioStream);

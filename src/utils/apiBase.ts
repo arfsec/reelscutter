@@ -1,12 +1,11 @@
+import { Capacitor } from '@capacitor/core';
+
 const rawConfiguredVideoBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 const rawConfiguredLicenseBase = (import.meta.env.VITE_LICENSE_API_URL || '').trim().replace(/\/+$/, '');
 
 export function isCapacitorNative(): boolean {
   if (typeof window === 'undefined') return false;
-  const capNative = (
-    window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }
-  ).Capacitor?.isNativePlatform?.();
-  if (capNative) return true;
+  if (Capacitor.isNativePlatform()) return true;
   const { protocol, hostname, port } = window.location;
   if (protocol === 'capacitor:' || protocol === 'ionic:') return true;
   return hostname === 'localhost' && !port;

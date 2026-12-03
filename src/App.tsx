@@ -41,6 +41,9 @@ import {
 import LicenseGate from './components/LicenseGate';
 import AdminPanel from './components/AdminPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import {
   apiUrl,
   hasVideoBackendServer,
@@ -58,53 +61,20 @@ import { getDeviceIdentity } from './utils/deviceFingerprint';
 const LICENSE_STORAGE_KEY = 'rc_license_auth_v1';
 const STUDIO_DRAFT_STORAGE_KEY = 'rc_studio_draft_v1';
 
-interface CapacitorFilesystemPlugin {
-  requestPermissions?: () => Promise<{ publicStorage?: string }>;
-  writeFile: (opts: {
-    path: string;
-    data: string;
-    directory: string;
-    recursive?: boolean;
-  }) => Promise<{ uri?: string }>;
-  getUri?: (opts: { path: string; directory: string }) => Promise<{ uri: string }>;
+interface CapacitorMediaSavePlugin {
+  saveVideoToGallery: (opts: {
+    uri: string;
+    filename: string;
+    mimeType?: string;
+  }) => Promise<{ uri?: string; location?: string }>;
+  shareToFacebookReels: (opts: {
+    uri: string;
+    mimeType?: string;
+    caption?: string;
+  }) => Promise<{ launched?: string; activity?: string }>;
 }
 
-interface CapacitorSharePlugin {
-  share: (opts: {
-    title?: string;
-    text?: string;
-    url?: string;
-    files?: string[];
-    dialogTitle?: string;
-  }) => Promise<{ activityType?: string }>;
-}
-
-interface CapacitorBridgeWindow {
-  Capacitor?: {
-    Plugins?: {
-      Filesystem?: CapacitorFilesystemPlugin;
-      Share?: CapacitorSharePlugin;
-    };
-    registerPlugin?: <T>(pluginName: string) => T;
-    isPluginAvailable?: (pluginName: string) => boolean;
-  };
-}
-
-function getCapacitorPlugin<T>(name: 'Filesystem' | 'Share'): T | null {
-  if (typeof window === 'undefined') return null;
-  const cap = (window as unknown as CapacitorBridgeWindow).Capacitor;
-  if (!cap) return null;
-  const existing = cap.Plugins?.[name];
-  if (existing) return existing as unknown as T;
-  if (typeof cap.registerPlugin === 'function') {
-    try {
-      return cap.registerPlugin<T>(name);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
+const MediaSave = registerPlugin<CapacitorMediaSavePlugin>('MediaSave');
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -464,6 +434,57 @@ export default function App() {
     }
   }, []);
 
+  const writeBlobInChunksToNative = useCallback(
+    async (
+      rawBlob: Blob,
+      path: string,
+      directory: Directory,
+      onChunkPct?: (pct: number) => void
+    ): Promise<string> => {
+      const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB per IPC write
+      let offset = 0;
+      let uri = '';
+      if (rawBlob.size === 0) {
+        const res = await Filesystem.writeFile({
+          path,
+          data: '',
+          directory,
+          recursive: true,
+        });
+        return res.uri;
+      }
+      while (offset < rawBlob.size) {
+        const end = Math.min(rawBlob.size, offset + CHUNK_SIZE);
+        const base64Chunk = await blobToBase64(rawBlob.slice(offset, end));
+        if (offset === 0) {
+          const res = await Filesystem.writeFile({
+            path,
+            data: base64Chunk,
+            directory,
+            recursive: true,
+          });
+          uri = res.uri;
+        } else {
+          await Filesystem.appendFile({
+            path,
+            data: base64Chunk,
+            directory,
+          });
+        }
+        offset = end;
+        if (onChunkPct) {
+          onChunkPct(Math.round((offset / rawBlob.size) * 100));
+        }
+      }
+      if (!uri) {
+        const uriRes = await Filesystem.getUri({ path, directory });
+        uri = uriRes.uri;
+      }
+      return uri;
+    },
+    []
+  );
+
   const saveBlobToUserDevice = useCallback(
     async (rawBlob: Blob, filename: string, keyMarker: string): Promise<string> => {
       let outName = filename.includes('.') ? filename : `${filename}.mp4`;
@@ -471,83 +492,118 @@ export default function App() {
         outName = outName.replace(/\.mp4$/i, '.webm');
       }
 
-      const fsPlugin = getCapacitorPlugin<CapacitorFilesystemPlugin>('Filesystem');
-      if (fsPlugin && typeof fsPlugin.writeFile === 'function') {
+      if (isCapacitorNative()) {
         setDownloadProgress({
           key: keyMarker,
-          label: `Menyimpan ${outName} ke perangkat...`,
-          pct: 60,
+          label: `Menyimpan ${outName} ke Galeri HP...`,
+          pct: 35,
         });
+
         try {
-          await fsPlugin.requestPermissions?.();
+          await Filesystem.requestPermissions();
         } catch {
           // ignore on Android 10+ scoped storage
         }
-        const base64Data = await blobToBase64(rawBlob);
-        setDownloadProgress({
-          key: keyMarker,
-          label: `Menulis ${outName} ke folder Documents/ReelsCutter...`,
-          pct: 88,
-        });
 
-        const tryTargets: Array<{ dir: string; path: string; label: string }> = [
+        const mimeType =
+          rawBlob.type || (outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
+        const tempPath = `ReelsCutter_tmp_${Date.now()}_${outName}`;
+        let cacheUri = '';
+        let lastNativeError: unknown = null;
+
+        // 1. Write to app CACHE in 3 MB chunks (no permission required & safe for large MP4s)
+        try {
+          cacheUri = await writeBlobInChunksToNative(rawBlob, tempPath, Directory.Cache, (p) => {
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Menyiapkan file ${outName} (${Math.round(35 + p * 0.45)}%)...`,
+              pct: Math.min(82, Math.round(35 + p * 0.45)),
+            });
+          });
+        } catch (cacheErr) {
+          lastNativeError = cacheErr;
+        }
+
+        // 2. Primary Android path: commit from CACHE into Galeri HP (Movies/ReelsCutter) via MediaSave plugin
+        if (cacheUri) {
+          try {
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Menyimpan ${outName} ke Galeri HP (Movies/ReelsCutter)...`,
+              pct: 92,
+            });
+            const savedRes = await MediaSave.saveVideoToGallery({
+              uri: cacheUri,
+              filename: outName,
+              mimeType,
+            });
+            await Filesystem.deleteFile({ path: tempPath, directory: Directory.Cache }).catch(
+              () => undefined
+            );
+            return savedRes?.location || `Galeri HP · Movies/ReelsCutter/${outName}`;
+          } catch (mediaErr) {
+            lastNativeError = mediaErr;
+          }
+        }
+
+        // 3. Fallback to public Android shared folders (Documents / Download)
+        const publicTargets: Array<{ dir: Directory; path: string; label: string }> = [
           {
-            dir: 'DOCUMENTS',
+            dir: Directory.Documents,
             path: `ReelsCutter/${outName}`,
             label: `Documents/ReelsCutter/${outName}`,
           },
           {
-            dir: 'EXTERNAL_STORAGE',
+            dir: Directory.ExternalStorage,
             path: `Download/ReelsCutter/${outName}`,
             label: `Download/ReelsCutter/${outName}`,
           },
-          {
-            dir: 'DATA',
-            path: `ReelsCutter/${outName}`,
-            label: `Penyimpanan Aplikasi/ReelsCutter/${outName}`,
-          },
         ];
 
-        for (const target of tryTargets) {
+        for (const target of publicTargets) {
           try {
-            await fsPlugin.writeFile({
-              path: target.path,
-              data: base64Data,
-              directory: target.dir,
-              recursive: true,
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Menulis ${outName} ke ${target.label}...`,
+              pct: 90,
             });
+            await writeBlobInChunksToNative(rawBlob, target.path, target.dir);
+            if (cacheUri) {
+              await Filesystem.deleteFile({ path: tempPath, directory: Directory.Cache }).catch(
+                () => undefined
+              );
+            }
             return target.label;
-          } catch {
-            // try next accessible Android directory
+          } catch (dirErr) {
+            lastNativeError = dirErr;
           }
         }
 
-        // Last native resort: write to CACHE and trigger Share sheet so user can save to Files/Gallery/Reels
-        const sharePlugin = getCapacitorPlugin<CapacitorSharePlugin>('Share');
-        if (sharePlugin && typeof sharePlugin.share === 'function') {
-          const cacheWrite = await fsPlugin.writeFile({
-            path: `ReelsCutter/${outName}`,
-            data: base64Data,
-            directory: 'CACHE',
-            recursive: true,
-          });
-          const shareUri =
-            cacheWrite.uri ||
-            (await fsPlugin.getUri?.({ path: `ReelsCutter/${outName}`, directory: 'CACHE' }))?.uri;
-          if (shareUri) {
-            await sharePlugin.share({
+        // 4. Fallback via native Android Share Sheet from CACHE so user can Save to Files/Galeri
+        if (cacheUri && Capacitor.isPluginAvailable('Share')) {
+          try {
+            await Share.share({
               title: outName,
-              files: [shareUri],
+              files: [cacheUri],
               dialogTitle: 'Simpan atau Bagikan Video',
             });
             return `Dibagikan/disimpan melalui menu sistem (${outName})`;
+          } catch (shareErr) {
+            lastNativeError = shareErr;
           }
         }
-      }
 
-      if (isCapacitorNative()) {
+        const errDetail =
+          lastNativeError instanceof Error ? lastNativeError.message : String(lastNativeError || '');
+        if (/not implemented|unimplemented/i.test(errDetail) || !Capacitor.isPluginAvailable('Filesystem')) {
+          throw new Error(
+            'Plugin penyimpanan native belum terpasang di APK ini. Silakan pasang APK versi terbaru dari Admin.'
+          );
+        }
         throw new Error(
-          'Plugin penyimpanan perangkat belum aktif pada APK ini. Silakan pasang pembaruan APK terbaru.'
+          errDetail
+            ? `Gagal menyimpan video ke HP: ${errDetail}`
+            : 'Gagal menyimpan video ke penyimpanan HP. Periksa izin penyimpanan aplikasi di Pengaturan HP.'
         );
       }
 
@@ -561,7 +617,7 @@ export default function App() {
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
       return `Folder Download (${outName})`;
     },
-    []
+    [writeBlobInChunksToNative]
   );
 
   const fetchSegmentBlob = useCallback(
@@ -771,57 +827,58 @@ export default function App() {
 
       try {
         const { blob, outName } = await fetchSegmentBlob(seg, seo.filename, uploadMarker);
-        const fsPlugin = getCapacitorPlugin<CapacitorFilesystemPlugin>('Filesystem');
-        const sharePlugin = getCapacitorPlugin<CapacitorSharePlugin>('Share');
-
-        if (
-          isCapacitorNative() &&
-          fsPlugin &&
-          typeof fsPlugin.writeFile === 'function' &&
-          sharePlugin &&
-          typeof sharePlugin.share === 'function'
-        ) {
+        const mime =
+          blob.type || (outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
+        if (isCapacitorNative() && Capacitor.isPluginAvailable('Filesystem')) {
           setDownloadProgress({
             key: uploadMarker,
-            label: `Menyiapkan ${outName} untuk dikirim ke Facebook Reels...`,
-            pct: 80,
+            label: `Menyiapkan ${outName} untuk Upload Facebook Reels...`,
+            pct: 60,
           });
-          const base64Data = await blobToBase64(blob);
           const sharePath = `ReelsCutter/${outName}`;
-          const written = await fsPlugin.writeFile({
-            path: sharePath,
-            data: base64Data,
-            directory: 'CACHE',
-            recursive: true,
-          });
-          const fileUri =
-            written.uri ||
-            (await fsPlugin.getUri?.({ path: sharePath, directory: 'CACHE' }))?.uri;
-          if (fileUri) {
-            try {
-              await sharePlugin.share({
-                title: seo.title,
-                text: seo.fullText,
-                files: [fileUri],
-                dialogTitle: 'Pilih Facebook → Reels untuk Posting Otomatis',
-              });
-            } catch {
-              await sharePlugin.share({
-                title: seo.title,
-                text: seo.fullText,
-                url: fileUri,
-                dialogTitle: 'Pilih Facebook → Reels untuk Posting Otomatis',
+          const fileUri = await writeBlobInChunksToNative(
+            blob,
+            sharePath,
+            Directory.Cache,
+            (p) => {
+              setDownloadProgress({
+                key: uploadMarker,
+                label: `Menyiapkan ${outName} untuk Upload Facebook Reels (${Math.round(60 + p * 0.3)}%)...`,
+                pct: Math.min(92, Math.round(60 + p * 0.3)),
               });
             }
-            setDownloadNotice(
-              `Video ${outName} & judul SEO dikirim ke menu Share! Pilih ikon Facebook → Reels untuk langsung posting.`
-            );
-            return;
+          );
+          if (fileUri) {
+            try {
+              const res = await MediaSave.shareToFacebookReels({
+                uri: fileUri,
+                mimeType: mime,
+                caption: seo.fullText,
+              });
+              setDownloadNotice(
+                res?.launched === 'facebook-reels'
+                  ? `Video ${outName} langsung dibuka di Facebook Upload Reels! Judul SEO sudah disalin ke clipboard untuk ditempel.`
+                  : `Video ${outName} dibuka ke aplikasi Facebook! Pilih "Reels" lalu tempel judul SEO yang sudah disalin.`
+              );
+              return;
+            } catch {
+              if (Capacitor.isPluginAvailable('Share')) {
+                await Share.share({
+                  title: seo.title,
+                  text: seo.fullText,
+                  files: [fileUri],
+                  dialogTitle: 'Pilih Facebook → Reels untuk Upload Video',
+                });
+                setDownloadNotice(
+                  `Video ${outName} dikirim! Pilih ikon Facebook → Reels untuk upload postingan.`
+                );
+                return;
+              }
+            }
           }
         }
 
         // Mobile browser Web Share API Level 2 (attaches MP4 directly into Facebook / Reels app)
-        const mime = blob.type || 'video/mp4';
         const videoFile = new File([blob], outName, { type: mime });
         const navWithShare = navigator as unknown as {
           canShare?: (data: { files?: File[] }) => boolean;
@@ -870,7 +927,13 @@ export default function App() {
         setDownloadProgress((curr) => (curr?.key === uploadMarker ? null : curr));
       }
     },
-    [activeJob, copyTextToClipboard, fetchSegmentBlob, saveBlobToUserDevice]
+    [
+      activeJob,
+      copyTextToClipboard,
+      fetchSegmentBlob,
+      saveBlobToUserDevice,
+      writeBlobInChunksToNative,
+    ]
   );
 
   // Clean up object URL for logo preview
@@ -2705,20 +2768,43 @@ export default function App() {
                     </p>
                     <p className="text-xs text-blue-900 mt-1 break-words">
                       File <span className="font-mono font-semibold">{uploadGuide.filename}</span>{' '}
-                      sudah disimpan otomatis. Klik <strong>Buka FB Reels Web</strong> lalu pilih video tersebut &amp; tempel judul:{' '}
+                      sudah disimpan otomatis. Klik{' '}
+                      <strong>
+                        {isCapacitorNative() ? 'Kirim ke Upload FB Reels' : 'Buka FB Reels Web'}
+                      </strong>{' '}
+                      lalu pilih video tersebut &amp; tempel judul:{' '}
                       <span className="font-medium">&ldquo;{uploadGuide.seoTitle}&rdquo;</span>
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <a
-                      href="https://www.facebook.com/reels/create/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap inline-flex items-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Buka FB Reels Web</span>
-                    </a>
+                    {isCapacitorNative() ? (
+                      <button
+                        type="button"
+                        disabled={Boolean(downloadProgress)}
+                        onClick={() =>
+                          void handleUploadToFbReels(uploadGuide.seg, {
+                            title: uploadGuide.seoTitle,
+                            hashtags: '',
+                            fullText: uploadGuide.fullText,
+                            filename: uploadGuide.filename,
+                          })
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Kirim ke Upload FB Reels</span>
+                      </button>
+                    ) : (
+                      <a
+                        href="https://www.facebook.com/reels/create/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Buka FB Reels Web</span>
+                      </a>
+                    )}
                     <button
                       type="button"
                       disabled={Boolean(downloadProgress)}

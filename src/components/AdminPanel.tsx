@@ -89,11 +89,11 @@ jobs:
 
       - name: Configure Capacitor Android & Plugins
         run: |
-          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem @capacitor/share
+          npm install --legacy-peer-deps @capacitor/cli@^9.0.0 @capacitor/android@^9.0.0
           npx cap add android || true
           npx cap sync android
           python3 - <<'PYEOF'
-          import os
+          import os, textwrap
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           if os.path.exists(manifest_path):
               with open(manifest_path, "r", encoding="utf-8") as f:
@@ -110,9 +110,296 @@ jobs:
                       extra = ' android:maxSdkVersion="32"' if p == "android.permission.WRITE_EXTERNAL_STORAGE" else ""
                       xml = xml.replace("<application", f'<uses-permission android:name="{p}"{extra} />\\n    <application', 1)
               if "usesCleartextTraffic" not in xml:
-                  xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+                  xml = xml.replace("<application", '<application android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true"', 1)
+              if "<queries>" not in xml:
+                  queries_xml = (
+                      '    <queries>\\n'
+                      '        <package android:name="com.facebook.katana" />\\n'
+                      '        <package android:name="com.facebook.lite" />\\n'
+                      '        <package android:name="com.facebook.orca" />\\n'
+                      '        <intent>\\n'
+                      '            <action android:name="android.intent.action.SEND" />\\n'
+                      '            <data android:mimeType="video/*" />\\n'
+                      '        </intent>\\n'
+                      '    </queries>\\n'
+                  )
+                  xml = xml.replace("<application", queries_xml + "    <application", 1)
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(xml)
+
+          xml_dir = "android/app/src/main/res/xml"
+          os.makedirs(xml_dir, exist_ok=True)
+          file_paths_xml = textwrap.dedent("""\\
+              <?xml version="1.0" encoding="utf-8"?>
+              <paths xmlns:android="http://schemas.android.com/apk/res/android">
+                  <external-path name="my_images" path="." />
+                  <cache-path name="my_cache_images" path="." />
+                  <files-path name="my_files" path="." />
+                  <external-cache-path name="my_ext_cache" path="." />
+                  <external-files-path name="my_ext_files" path="." />
+              </paths>
+          """)
+          with open(os.path.join(xml_dir, "file_paths.xml"), "w", encoding="utf-8") as f:
+              f.write(file_paths_xml)
+
+          java_dir = "android/app/src/main/java/com/limopancer/reelscutter"
+          os.makedirs(java_dir, exist_ok=True)
+          media_save_java = textwrap.dedent("""\\
+              package com.limopancer.reelscutter;
+
+              import android.content.ClipData;
+              import android.content.ClipboardManager;
+              import android.content.ComponentName;
+              import android.content.ContentResolver;
+              import android.content.ContentValues;
+              import android.content.Context;
+              import android.content.Intent;
+              import android.content.pm.PackageManager;
+              import android.content.pm.ResolveInfo;
+              import android.media.MediaScannerConnection;
+              import android.net.Uri;
+              import android.os.Build;
+              import android.os.Environment;
+              import android.provider.MediaStore;
+              import androidx.core.content.FileProvider;
+              import com.getcapacitor.JSObject;
+              import com.getcapacitor.Plugin;
+              import com.getcapacitor.PluginCall;
+              import com.getcapacitor.PluginMethod;
+              import com.getcapacitor.annotation.CapacitorPlugin;
+              import java.io.File;
+              import java.io.FileInputStream;
+              import java.io.FileOutputStream;
+              import java.io.InputStream;
+              import java.io.OutputStream;
+              import java.util.List;
+              import java.util.Locale;
+
+              @CapacitorPlugin(name = "MediaSave")
+              public class MediaSavePlugin extends Plugin {
+                  @PluginMethod
+                  public void saveVideoToGallery(PluginCall call) {
+                      String uriStr = call.getString("uri");
+                      String filename = call.getString("filename", "ReelsCutter_Video.mp4");
+                      String mimeType = call.getString("mimeType", "video/mp4");
+
+                      if (uriStr == null || uriStr.isEmpty()) {
+                          call.reject("URI video kosong.");
+                          return;
+                      }
+
+                      try {
+                          Uri srcUri = Uri.parse(uriStr);
+                          ContentResolver resolver = getContext().getContentResolver();
+                          try (InputStream in = "file".equals(srcUri.getScheme()) && srcUri.getPath() != null
+                              ? new FileInputStream(new File(srcUri.getPath()))
+                              : resolver.openInputStream(srcUri)) {
+                              if (in == null) {
+                                  call.reject("Tidak dapat membaca file video sementara.");
+                                  return;
+                              }
+
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                  ContentValues values = new ContentValues();
+                                  values.put(MediaStore.Video.Media.DISPLAY_NAME, filename);
+                                  values.put(MediaStore.Video.Media.MIME_TYPE, mimeType);
+                                  values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReelsCutter");
+                                  values.put(MediaStore.Video.Media.IS_PENDING, 1);
+
+                                  Uri itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                                  if (itemUri == null) {
+                                      call.reject("Gagal membuat entri MediaStore Galeri.");
+                                      return;
+                                  }
+                                  try (OutputStream out = resolver.openOutputStream(itemUri)) {
+                                      if (out == null) {
+                                          resolver.delete(itemUri, null, null);
+                                          call.reject("Gagal membuka stream output Galeri.");
+                                          return;
+                                      }
+                                      byte[] buf = new byte[65536];
+                                      int len;
+                                      while ((len = in.read(buf)) > 0) {
+                                          out.write(buf, 0, len);
+                                      }
+                                  } catch (Exception writeErr) {
+                                      resolver.delete(itemUri, null, null);
+                                      throw writeErr;
+                                  }
+                                  values.clear();
+                                  values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                                  resolver.update(itemUri, values, null, null);
+
+                                  JSObject ret = new JSObject();
+                                  ret.put("uri", itemUri.toString());
+                                  ret.put("location", "Galeri HP · Movies/ReelsCutter/" + filename);
+                                  call.resolve(ret);
+                              } else {
+                                  File dir = new File(
+                                      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                                      "ReelsCutter"
+                                  );
+                                  if (!dir.exists() && !dir.mkdirs()) {
+                                      call.reject("Gagal membuat folder Movies/ReelsCutter.");
+                                      return;
+                                  }
+                                  File dest = new File(dir, filename);
+                                  try (OutputStream out = new FileOutputStream(dest)) {
+                                      byte[] buf = new byte[65536];
+                                      int len;
+                                      while ((len = in.read(buf)) > 0) {
+                                          out.write(buf, 0, len);
+                                      }
+                                  }
+                                  MediaScannerConnection.scanFile(
+                                      getContext(),
+                                      new String[]{dest.getAbsolutePath()},
+                                      new String[]{mimeType},
+                                      null
+                                  );
+                                  JSObject ret = new JSObject();
+                                  ret.put("uri", Uri.fromFile(dest).toString());
+                                  ret.put("location", "Galeri HP · Movies/ReelsCutter/" + filename);
+                                  call.resolve(ret);
+                              }
+                          }
+                      } catch (Exception e) {
+                          call.reject("Gagal menyimpan ke Galeri: " + e.getMessage(), e);
+                      }
+                  }
+
+                  @PluginMethod
+                  public void shareToFacebookReels(PluginCall call) {
+                      String uriStr = call.getString("uri");
+                      String mimeType = call.getString("mimeType", "video/mp4");
+                      String caption = call.getString("caption", "");
+
+                      if (uriStr == null || uriStr.isEmpty()) {
+                          call.reject("URI video kosong.");
+                          return;
+                      }
+
+                      try {
+                          if (caption != null && !caption.isEmpty()) {
+                              ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                              if (cm != null) {
+                                  cm.setPrimaryClip(ClipData.newPlainText("ReelsCutter SEO", caption));
+                              }
+                          }
+
+                          Uri parsed = Uri.parse(uriStr);
+                          Uri contentUri = parsed;
+                          if ("file".equals(parsed.getScheme()) && parsed.getPath() != null) {
+                              File srcFile = new File(parsed.getPath());
+                              contentUri = FileProvider.getUriForFile(
+                                  getContext(),
+                                  getContext().getPackageName() + ".fileprovider",
+                                  srcFile
+                              );
+                          }
+
+                          PackageManager pm = getContext().getPackageManager();
+                          String[] fbPackages = new String[]{"com.facebook.katana", "com.facebook.lite"};
+                          for (String pkg : fbPackages) {
+                              Intent probe = new Intent(Intent.ACTION_SEND);
+                              probe.setType(mimeType);
+                              probe.setPackage(pkg);
+                              List<ResolveInfo> matches = pm.queryIntentActivities(probe, 0);
+                              if (matches != null && !matches.isEmpty()) {
+                                  ResolveInfo reelsMatch = null;
+                                  for (ResolveInfo ri : matches) {
+                                      String actName = ri.activityInfo != null && ri.activityInfo.name != null
+                                          ? ri.activityInfo.name.toLowerCase(Locale.ROOT)
+                                          : "";
+                                      String label = ri.loadLabel(pm) != null
+                                          ? ri.loadLabel(pm).toString().toLowerCase(Locale.ROOT)
+                                          : "";
+                                      if (actName.contains("reel") || label.contains("reel")) {
+                                          reelsMatch = ri;
+                                          break;
+                                      }
+                                  }
+
+                                  Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                                  sendIntent.setType(mimeType);
+                                  sendIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                                  if (caption != null && !caption.isEmpty()) {
+                                      sendIntent.putExtra(Intent.EXTRA_TEXT, caption);
+                                  }
+                                  sendIntent.setPackage(pkg);
+                                  sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                                  getContext().grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                                  if (reelsMatch != null && reelsMatch.activityInfo != null) {
+                                      sendIntent.setComponent(new ComponentName(
+                                          reelsMatch.activityInfo.packageName,
+                                          reelsMatch.activityInfo.name
+                                      ));
+                                      getContext().startActivity(sendIntent);
+                                      JSObject ret = new JSObject();
+                                      ret.put("launched", "facebook-reels");
+                                      ret.put("activity", reelsMatch.activityInfo.name);
+                                      call.resolve(ret);
+                                      return;
+                                  }
+
+                                  if (matches.size() == 1) {
+                                      getContext().startActivity(sendIntent);
+                                      JSObject ret = new JSObject();
+                                      ret.put("launched", "facebook-app");
+                                      ret.put("activity", matches.get(0).activityInfo != null ? matches.get(0).activityInfo.name : pkg);
+                                      call.resolve(ret);
+                                      return;
+                                  }
+
+                                  Intent chooser = Intent.createChooser(sendIntent, "Pilih Reels di Facebook");
+                                  chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                  getContext().startActivity(chooser);
+                                  JSObject ret = new JSObject();
+                                  ret.put("launched", "facebook-menu");
+                                  call.resolve(ret);
+                                  return;
+                              }
+                          }
+
+                          Intent sysIntent = new Intent(Intent.ACTION_SEND);
+                          sysIntent.setType(mimeType);
+                          sysIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                          if (caption != null && !caption.isEmpty()) {
+                              sysIntent.putExtra(Intent.EXTRA_TEXT, caption);
+                          }
+                          sysIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                          Intent chooser = Intent.createChooser(sysIntent, "Pilih Facebook → Reels");
+                          chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          getContext().startActivity(chooser);
+                          JSObject ret = new JSObject();
+                          ret.put("launched", "system-chooser");
+                          call.resolve(ret);
+                      } catch (Exception e) {
+                          call.reject("Gagal membuka Upload Facebook Reels: " + e.getMessage(), e);
+                      }
+                  }
+              }
+          """)
+          with open(os.path.join(java_dir, "MediaSavePlugin.java"), "w", encoding="utf-8") as f:
+              f.write(media_save_java)
+
+          main_act = textwrap.dedent("""\\
+              package com.limopancer.reelscutter;
+
+              import android.os.Bundle;
+              import com.getcapacitor.BridgeActivity;
+
+              public class MainActivity extends BridgeActivity {
+                  @Override
+                  public void onCreate(Bundle savedInstanceState) {
+                      registerPlugin(MediaSavePlugin.class);
+                      super.onCreate(savedInstanceState);
+                  }
+              }
+          """)
+          with open(os.path.join(java_dir, "MainActivity.java"), "w", encoding="utf-8") as f:
+              f.write(main_act)
           PYEOF
 
       - name: Build newfixapk Debug APK with Gradle

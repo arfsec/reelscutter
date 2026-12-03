@@ -13,7 +13,10 @@ interface NativeCutSegmentInfo {
   fileUri: string;
 }
 
-interface NativeCutProgressResponse {
+export interface NativeCutProgressResponse {
+  jobId?: string;
+  title?: string;
+  createdAt?: string;
   status: 'processing' | 'completed' | 'error';
   progress: number;
   stepLabel: string;
@@ -22,6 +25,19 @@ interface NativeCutProgressResponse {
   height?: number;
   estimatedSegments?: number;
   segments?: NativeCutSegmentInfo[];
+  error?: string;
+}
+
+export interface NativeDownloadProgressResponse {
+  jobId?: string;
+  title?: string;
+  createdAt?: string;
+  status: 'downloading' | 'completed' | 'error';
+  progress: number;
+  loadedBytes: number;
+  totalBytes: number;
+  stepLabel: string;
+  fileUri?: string;
   error?: string;
 }
 
@@ -38,9 +54,46 @@ interface CapacitorMediaSaveCutPlugin {
     intervalSeconds: number;
     autoCut: boolean;
     baseFilename: string;
+    title?: string;
+    createdAt?: string;
   }) => Promise<{ started: boolean; jobId: string }>;
   getCutProgress: (opts: { jobId: string }) => Promise<NativeCutProgressResponse>;
   cleanupCutJob: (opts: { jobId: string }) => Promise<{ cleaned: boolean }>;
+  startFbDownloadJob: (opts: {
+    jobId: string;
+    proxyUrl: string;
+    directUrl?: string;
+    token?: string;
+    title?: string;
+    createdAt?: string;
+  }) => Promise<{ started: boolean; jobId: string }>;
+  getFbDownloadProgress: (opts: { jobId: string }) => Promise<NativeDownloadProgressResponse>;
+  cleanupDownloadJob: (opts: { jobId: string }) => Promise<{ cleaned: boolean }>;
+  getActiveBackgroundJobs: () => Promise<{
+    downloads: NativeDownloadProgressResponse[];
+    cuts: NativeCutProgressResponse[];
+  }>;
+  startBackgroundKeepAlive: (opts: {
+    title?: string;
+    text?: string;
+    progress?: number;
+  }) => Promise<{ active: boolean }>;
+  updateBackgroundKeepAlive: (opts: {
+    title?: string;
+    text?: string;
+    progress?: number;
+  }) => Promise<{ updated: boolean }>;
+  stopBackgroundKeepAlive: () => Promise<{ stopped: boolean }>;
+  normalizeMp4: (opts: {
+    uri: string;
+    filename?: string;
+    jobId?: string;
+  }) => Promise<{
+    uri: string;
+    sizeBytes?: number;
+    durationSec?: number;
+    normalized?: boolean;
+  }>;
 }
 
 const MediaSaveCut = registerPlugin<CapacitorMediaSaveCutPlugin>('MediaSave');
@@ -221,7 +274,6 @@ function pickSupportedVideoMime(): { mimeType: string; ext: 'mp4' | 'webm' } {
   if (typeof MediaRecorder === 'undefined') {
     return { mimeType: 'video/webm', ext: 'webm' };
   }
-  // Prefer explicit audio+video codec combinations first so audio tracks are never dropped by container defaults
   const candidates: Array<{ mimeType: string; ext: 'mp4' | 'webm' }> = [
     { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
     { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
@@ -401,7 +453,6 @@ async function createDemoBlob(
   const { mimeType: preferredMime } = pickSupportedVideoMime();
   const stream = canvas.captureStream(24);
 
-  // Synthesize clear speech-cadence + background music audio track so demo clips always have real sound
   let demoAudioCtx: AudioContext | null = null;
   const oscList: OscillatorNode[] = [];
   try {
@@ -448,7 +499,7 @@ async function createDemoBlob(
   let lastReportAt = 0;
   try {
     await new Promise<void>((resolve) => {
-      const draw = () => {
+      const tick = () => {
         const elapsed = (Date.now() - startMs) / 1000;
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -459,22 +510,23 @@ async function createDemoBlob(
         ctx.textAlign = 'center';
         ctx.fillText('ReelsCutter Demo Video', canvas.width / 2, 540);
         ctx.font = '500 28px monospace';
-        ctx.fillText(`${elapsed.toFixed(1)}s / 4.0s`, canvas.width / 2, 660);
+        ctx.fillText(`${elapsed.toFixed(1)}s / 36.0s`, canvas.width / 2, 660);
 
         const now = Date.now();
         if (onProgress && now - lastReportAt >= 250) {
           lastReportAt = now;
-          const pct = Math.min(20, 8 + Math.round((elapsed / 4) * 12));
-          onProgress(pct, `Menyiapkan simulasi video & audio (${elapsed.toFixed(1)}d / 4.0d)...`);
+          const pct = Math.min(20, 8 + Math.round((elapsed / 36) * 12));
+          onProgress(pct, `Menyiapkan simulasi video & audio (${elapsed.toFixed(1)}d / 36.0d)...`);
         }
 
-        if (elapsed >= 4) {
+        if (elapsed >= 36) {
+          window.clearInterval(timer);
           resolve();
-          return;
         }
-        requestAnimationFrame(draw);
       };
-      draw();
+      // Use interval so background tab minimization doesn't freeze frame pump
+      const timer = window.setInterval(tick, 42);
+      tick();
     });
 
     if (recorder.state === 'recording') {
@@ -500,32 +552,52 @@ async function createDemoBlob(
   const blob = new Blob(chunks, { type: mimeType });
   return {
     file: new File([blob], `demo_reelscutter.${ext}`, { type: mimeType }),
-    duration: 4,
+    duration: 36,
     title: 'Demo Video ReelsCutter',
   };
 }
 
+/**
+ * Legacy export kept non-blocking so background tasks continue seamlessly without pausing.
+ */
 export async function waitForForeground(): Promise<void> {
-  if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-    return;
+  return;
+}
+
+export async function startNativeBackgroundKeepAlive(
+  title: string,
+  text: string,
+  progress = 0
+): Promise<() => Promise<void>> {
+  if (!isCapacitorNative()) {
+    return async () => undefined;
   }
-  await new Promise<void>((resolve) => {
-    const onVis = () => {
-      if (document.visibilityState === 'visible') {
-        document.removeEventListener('visibilitychange', onVis);
-        window.removeEventListener('focus', onFocus);
-        resolve();
+  try {
+    await MediaSaveCut.startBackgroundKeepAlive({ title, text, progress });
+    return async () => {
+      try {
+        await MediaSaveCut.stopBackgroundKeepAlive();
+      } catch {
+        // ignore
       }
     };
-    const onFocus = () => {
-      if (document.visibilityState === 'visible') {
-        onVis();
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('focus', onFocus);
-  });
-  await new Promise<void>((r) => window.setTimeout(r, 400));
+  } catch {
+    return async () => undefined;
+  }
+}
+
+export async function listNativeBackgroundJobs(): Promise<{
+  downloads: NativeDownloadProgressResponse[];
+  cuts: NativeCutProgressResponse[];
+}> {
+  if (!isCapacitorNative()) {
+    return { downloads: [], cuts: [] };
+  }
+  try {
+    return await MediaSaveCut.getActiveBackgroundJobs();
+  } catch {
+    return { downloads: [], cuts: [] };
+  }
 }
 
 async function acquireScreenWakeLock(): Promise<() => void> {
@@ -545,6 +617,76 @@ async function acquireScreenWakeLock(): Promise<() => void> {
   return () => undefined;
 }
 
+export function mapNativeCutSegments(
+  segments: NativeCutSegmentInfo[] | undefined
+): VideoSegment[] {
+  return (segments || []).map((s) => ({
+    index: s.index,
+    filename: s.filename,
+    startTime: s.startTime,
+    endTime: s.endTime,
+    duration: s.duration,
+    sizeBytes: s.sizeBytes,
+    streamUrl: Capacitor.convertFileSrc(s.fileUri),
+    downloadUrl: s.fileUri,
+    nativeUri: s.fileUri,
+  }));
+}
+
+export async function pollNativeFbDownloadUntilDone(params: {
+  jobId: string;
+  onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
+}): Promise<{ fileUri: string; totalBytes: number }> {
+  while (true) {
+    await new Promise<void>((r) => window.setTimeout(r, 450));
+    const st = await MediaSaveCut.getFbDownloadProgress({ jobId: params.jobId });
+    const loadedMb = (st.loadedBytes || 0) / (1024 * 1024);
+    params.onProgress(loadedMb, st.progress ?? -1, st.stepLabel);
+    if (st.status === 'error') {
+      throw new Error(st.error || 'Gagal mengunduh video dari Facebook.');
+    }
+    if (st.status === 'completed' && st.fileUri) {
+      return {
+        fileUri: st.fileUri,
+        totalBytes: st.totalBytes || st.loadedBytes || 0,
+      };
+    }
+  }
+}
+
+export async function fetchFacebookVideoNative(params: {
+  jobId: string;
+  createdAt: string;
+  proxyUrl: string;
+  directUrl?: string;
+  title: string;
+  token: string;
+  onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
+}): Promise<{ fileUri: string; totalBytes: number } | null> {
+  if (!isCapacitorNative()) return null;
+  try {
+    await MediaSaveCut.startFbDownloadJob({
+      jobId: params.jobId,
+      proxyUrl: params.proxyUrl,
+      directUrl: params.directUrl,
+      token: params.token,
+      title: params.title,
+      createdAt: params.createdAt,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/not implemented|unimplemented/i.test(msg)) {
+      return null;
+    }
+    throw err;
+  }
+
+  return pollNativeFbDownloadUntilDone({
+    jobId: params.jobId,
+    onProgress: params.onProgress,
+  });
+}
+
 export async function fetchFacebookVideoFile(params: {
   proxyUrl: string;
   directUrl?: string;
@@ -553,6 +695,11 @@ export async function fetchFacebookVideoFile(params: {
   onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
 }): Promise<File> {
   const releaseWakeLock = await acquireScreenWakeLock();
+  const stopBgService = await startNativeBackgroundKeepAlive(
+    'Mengunduh Video Facebook',
+    'Unduhan tetap berjalan saat aplikasi diminimize...',
+    0
+  );
   const safeBase = params.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'fb_reels';
 
   const doFetch = async (
@@ -574,32 +721,21 @@ export async function fetchFacebookVideoFile(params: {
     });
   };
 
-  let wentToBackground = false;
-  const trackBg = () => {
-    if (typeof document !== 'undefined' && document.hidden) {
-      wentToBackground = true;
-    }
-  };
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', trackBg);
-  }
-
   try {
-    const CHUNK_BYTES = 1536 * 1024; // 1.5 MB resumable chunks
+    const CHUNK_BYTES = 1536 * 1024;
     const chunks: BlobPart[] = [];
     let loaded = 0;
     let totalBytes = 0;
     let useDirect = false;
     let supportsRange = true;
     let retries = 0;
-    const MAX_RETRIES = 10;
+    const MAX_RETRIES = 14;
 
     while (true) {
-      await waitForForeground();
-      wentToBackground = false;
       const targetUrl = useDirect && params.directUrl ? params.directUrl : params.proxyUrl;
       const withAuth = !useDirect;
-      const rangeEnd = totalBytes > 0 ? Math.min(totalBytes - 1, loaded + CHUNK_BYTES - 1) : loaded + CHUNK_BYTES - 1;
+      const rangeEnd =
+        totalBytes > 0 ? Math.min(totalBytes - 1, loaded + CHUNK_BYTES - 1) : loaded + CHUNK_BYTES - 1;
       const rangeHdr = supportsRange ? `bytes=${loaded}-${rangeEnd}` : undefined;
 
       try {
@@ -672,7 +808,6 @@ export async function fetchFacebookVideoFile(params: {
           continue;
         }
 
-        // Server returned full 200 OK instead of 206 Range
         supportsRange = false;
         const lenHdr = Number(resp.headers.get('content-length') || 0);
         if (lenHdr > 0 && loaded === 0) {
@@ -684,7 +819,6 @@ export async function fetchFacebookVideoFile(params: {
         }
 
         const reader = resp.body.getReader();
-        // If we already had partial bytes before switching to 200 fallback, skip bytes already stored
         let streamOffset = 0;
         while (true) {
           const { done, value } = await reader.read();
@@ -705,20 +839,16 @@ export async function fetchFacebookVideoFile(params: {
         break;
       } catch (err) {
         retries += 1;
-        const wasHidden = typeof document !== 'undefined' && document.hidden;
         const isNetworkAbort =
           err instanceof TypeError ||
           (err instanceof Error && err.name === 'AbortError');
-        if (retries <= MAX_RETRIES && (wasHidden || wentToBackground || loaded > 0 || isNetworkAbort)) {
+        if (retries <= MAX_RETRIES && (loaded > 0 || isNetworkAbort)) {
           params.onProgress(
             loaded / (1024 * 1024),
             totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1,
-            wasHidden || wentToBackground
-              ? `Unduhan dijeda saat APK diminimize (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan) — lanjut otomatis...`
-              : `Menyambung ulang unduhan (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan)...`
+            `Menyambung ulang unduhan (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan)...`
           );
-          await waitForForeground();
-          await new Promise<void>((r) => window.setTimeout(r, 600));
+          await new Promise<void>((r) => window.setTimeout(r, 900));
           supportsRange = true;
           continue;
         }
@@ -732,16 +862,92 @@ export async function fetchFacebookVideoFile(params: {
     }
     return new File([blob], `${safeBase}.mp4`, { type: 'video/mp4' });
   } finally {
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', trackBg);
-    }
+    await stopBgService();
     releaseWakeLock();
+  }
+}
+
+export async function pollNativeCutJobUntilDone(params: {
+  jobId: string;
+  createdAt: string;
+  sourceTitle: string;
+  config: PipelineConfig;
+  knownDuration?: number;
+  knownWidth?: number;
+  knownHeight?: number;
+  knownParts?: number;
+  onJobUpdate: (job: VideoJob) => void;
+}): Promise<VideoJob> {
+  const { jobId, createdAt, sourceTitle, config } = params;
+  const w = params.knownWidth || 720;
+  const h = params.knownHeight || 1280;
+  const estParts = params.knownParts || 1;
+  const effectiveDur = params.knownDuration || 0;
+
+  while (true) {
+    await new Promise<void>((r) => window.setTimeout(r, 400));
+    const st = await MediaSaveCut.getCutProgress({ jobId });
+    const mappedSegments = mapNativeCutSegments(st.segments);
+
+    if (st.status === 'error') {
+      throw new Error(st.error || 'Pemotongan video di perangkat gagal.');
+    }
+
+    if (st.status === 'completed') {
+      const finalDur = st.durationSec && st.durationSec > 0 ? st.durationSec : effectiveDur;
+      const completedJob: VideoJob = {
+        id: jobId,
+        createdAt: st.createdAt || createdAt,
+        status: 'completed',
+        progress: 100,
+        stepLabel:
+          finalDur > 180 &&
+          (config.muteBacksound || config.watermarkEnabled || config.partTitleOverlayEnabled)
+            ? `Selesai! ${mappedSegments.length} bagian utuh dipotong cepat (Mode Video Panjang menjaga durasi penuh & kualitas asli).`
+            : `Selesai! ${mappedSegments.length} segmen siap disimpan ke Galeri HP.`,
+        config,
+        metadata: {
+          title: st.title || sourceTitle,
+          duration: finalDur,
+          width: st.width || w,
+          height: st.height || h,
+          hasAudio: true,
+          audioChannels: 2,
+          estimatedSegments: mappedSegments.length,
+        },
+        segments: mappedSegments,
+      };
+      params.onJobUpdate(completedJob);
+      return completedJob;
+    }
+
+    const livePct = Math.min(97, Math.max(36, 36 + Math.round((st.progress || 0) * 0.6)));
+    params.onJobUpdate({
+      id: jobId,
+      createdAt: st.createdAt || createdAt,
+      status: 'processing',
+      progress: livePct,
+      stepLabel: st.stepLabel || `Memotong video (${st.progress || 0}%)...`,
+      config,
+      metadata: {
+        title: st.title || sourceTitle,
+        duration: st.durationSec || effectiveDur,
+        width: st.width || w,
+        height: st.height || h,
+        hasAudio: true,
+        audioChannels: 2,
+        estimatedSegments: st.estimatedSegments || estParts,
+      },
+      segments: mappedSegments,
+    });
   }
 }
 
 export async function runBrowserLocalVideoJob(params: {
   sourceType: SourceType;
   videoFile: File | null;
+  nativeSourceUri?: string;
+  nativeSourceSizeBytes?: number;
   watermarkLogoFile: File | null;
   config: PipelineConfig;
   existingJobId?: string;
@@ -769,25 +975,101 @@ export async function runBrowserLocalVideoJob(params: {
     inputFile?.name.replace(/\.[^.]+$/, '') ||
     'Video ReelsCutter';
 
-  if (params.sourceType === 'demo') {
+  const baseSafeFilename =
+    sourceTitle.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) ||
+    'ReelsCutter_Video';
+  const intervalSecondsForCut = params.config.autoCut
+    ? Math.max(5, params.config.cutIntervalSeconds || 900)
+    : 9999999;
+
+  // Zero-copy native cut path for native Android downloaded Facebook files
+  if (params.nativeSourceUri && isCapacitorNative()) {
+    const probe = await MediaSaveCut.probeVideo({ uri: params.nativeSourceUri });
+    const effectiveDur =
+      probe?.durationSec && Number.isFinite(probe.durationSec) && probe.durationSec > 0
+        ? probe.durationSec
+        : 0;
+    if (effectiveDur <= 0) {
+      throw new Error('Gagal membaca durasi asli video di perangkat.');
+    }
+    const w = probe?.width || 720;
+    const h = probe?.height || 1280;
+    const estParts = params.config.autoCut
+      ? Math.max(1, Math.ceil(effectiveDur / intervalSecondsForCut))
+      : 1;
+
     params.onJobUpdate(
       makeBaseJob({
-        status: 'downloading',
-        progress: 8,
-        stepLabel: 'Menyiapkan simulasi video & audio di perangkat...',
+        status: 'processing',
+        progress: 36,
+        stepLabel: `Memotong cepat ${estParts} bagian di latar belakang...`,
+        metadata: {
+          title: sourceTitle,
+          duration: effectiveDur,
+          width: w,
+          height: h,
+          hasAudio: true,
+          audioChannels: 2,
+          estimatedSegments: estParts,
+        },
       })
     );
-    const demo = await createDemoBlob((pct, stepLabel) => {
+
+    await MediaSaveCut.startCutJob({
+      jobId,
+      uri: params.nativeSourceUri,
+      intervalSeconds: intervalSecondsForCut,
+      autoCut: params.config.autoCut,
+      baseFilename: baseSafeFilename,
+      title: sourceTitle,
+      createdAt,
+    });
+
+    try {
+      return await pollNativeCutJobUntilDone({
+        jobId,
+        createdAt,
+        sourceTitle,
+        config: params.config,
+        knownDuration: effectiveDur,
+        knownWidth: w,
+        knownHeight: h,
+        knownParts: estParts,
+        onJobUpdate: params.onJobUpdate,
+      });
+    } finally {
+      await MediaSaveCut.cleanupDownloadJob({ jobId }).catch(() => undefined);
+    }
+  }
+
+  if (params.sourceType === 'demo') {
+    const stopDemoBg = await startNativeBackgroundKeepAlive(
+      'Simulasi Video ReelsCutter',
+      'Menghasilkan video simulasi demo...',
+      10
+    );
+    try {
       params.onJobUpdate(
         makeBaseJob({
           status: 'downloading',
-          progress: pct,
-          stepLabel,
+          progress: 8,
+          stepLabel: 'Menyiapkan simulasi video & audio di perangkat...',
         })
       );
-    });
-    inputFile = demo.file;
-    sourceTitle = demo.title;
+      const demo = await createDemoBlob((pct, stepLabel) => {
+        params.onJobUpdate(
+          makeBaseJob({
+            status: 'downloading',
+            progress: pct,
+            stepLabel,
+          })
+        );
+      });
+      inputFile = demo.file;
+      sourceTitle = demo.title;
+    } finally {
+      await stopDemoBg();
+    }
   }
 
   if (!inputFile) {
@@ -803,12 +1085,6 @@ export async function runBrowserLocalVideoJob(params: {
   );
 
   const mp4Duration = await parseMp4DurationSeconds(inputFile);
-  const baseSafeFilename =
-    sourceTitle.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) ||
-    'ReelsCutter_Video';
-  const intervalSecondsForCut = params.config.autoCut
-    ? Math.max(5, params.config.cutIntervalSeconds || 900)
-    : 9999999;
 
   const tryNativeAndroidFastCut = async (knownDuration?: number): Promise<VideoJob | null> => {
     if (!isCapacitorNative() || !Capacitor.isPluginAvailable('Filesystem')) {
@@ -818,6 +1094,11 @@ export async function runBrowserLocalVideoJob(params: {
     const inputExt = extMatch ? `.${extMatch[1]}` : '.mp4';
     const tempCachePath = `rc_cut_input_${jobId}${inputExt}`;
     let staged = false;
+    const stopStagingBg = await startNativeBackgroundKeepAlive(
+      'Menyiapkan Video ReelsCutter',
+      'Menyalin file video ke pemrosesan latar belakang...',
+      18
+    );
 
     try {
       params.onJobUpdate(
@@ -886,87 +1167,29 @@ export async function runBrowserLocalVideoJob(params: {
         intervalSeconds: intervalSecondsForCut,
         autoCut: params.config.autoCut,
         baseFilename: baseSafeFilename,
+        title: sourceTitle,
+        createdAt,
       });
 
-      while (true) {
-        await waitForForeground();
-        await new Promise<void>((r) => window.setTimeout(r, 400));
-        const st = await MediaSaveCut.getCutProgress({ jobId });
-
-        const mappedSegments: VideoSegment[] = (st.segments || []).map((s) => ({
-          index: s.index,
-          filename: s.filename,
-          startTime: s.startTime,
-          endTime: s.endTime,
-          duration: s.duration,
-          sizeBytes: s.sizeBytes,
-          streamUrl: Capacitor.convertFileSrc(s.fileUri),
-          downloadUrl: s.fileUri,
-          nativeUri: s.fileUri,
-        }));
-
-        if (st.status === 'error') {
-          throw new Error(st.error || 'Pemotongan video di perangkat gagal.');
-        }
-
-        if (st.status === 'completed') {
-          const finalDur = st.durationSec && st.durationSec > 0 ? st.durationSec : effectiveDur;
-          const completedJob: VideoJob = {
-            id: jobId,
-            createdAt,
-            status: 'completed',
-            progress: 100,
-            stepLabel:
-              effectiveDur > 180 &&
-              (params.config.muteBacksound ||
-                params.config.watermarkEnabled ||
-                params.config.partTitleOverlayEnabled)
-                ? `Selesai! ${mappedSegments.length} bagian utuh dipotong cepat (Mode Video Panjang menjaga durasi penuh & kualitas asli).`
-                : `Selesai! ${mappedSegments.length} segmen siap disimpan ke Galeri HP.`,
-            config: params.config,
-            metadata: {
-              title: sourceTitle,
-              duration: finalDur,
-              width: st.width || w,
-              height: st.height || h,
-              hasAudio: true,
-              audioChannels: 2,
-              estimatedSegments: mappedSegments.length,
-            },
-            segments: mappedSegments,
-          };
-          params.onJobUpdate(completedJob);
-          return completedJob;
-        }
-
-        const livePct = Math.min(97, Math.max(36, 36 + Math.round((st.progress || 0) * 0.6)));
-        params.onJobUpdate(
-          makeBaseJob({
-            status: 'processing',
-            progress: livePct,
-            stepLabel: st.stepLabel || `Memotong video (${st.progress || 0}%)...`,
-            metadata: {
-              title: sourceTitle,
-              duration: st.durationSec || effectiveDur,
-              width: st.width || w,
-              height: st.height || h,
-              hasAudio: true,
-              audioChannels: 2,
-              estimatedSegments: st.estimatedSegments || estParts,
-            },
-            segments: mappedSegments,
-          })
-        );
-      }
+      return await pollNativeCutJobUntilDone({
+        jobId,
+        createdAt,
+        sourceTitle,
+        config: params.config,
+        knownDuration: effectiveDur,
+        knownWidth: w,
+        knownHeight: h,
+        knownParts: estParts,
+        onJobUpdate: params.onJobUpdate,
+      });
     } catch (nativeErr) {
       const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
-      if (
-        /UNSUPPORTED_MUXER_CODEC|not implemented|unimplemented/i.test(msg)
-      ) {
+      if (/UNSUPPORTED_MUXER_CODEC|not implemented|unimplemented/i.test(msg)) {
         return null;
       }
       throw nativeErr;
     } finally {
+      await stopStagingBg();
       if (staged) {
         await Filesystem.deleteFile({
           path: tempCachePath,
@@ -976,19 +1199,19 @@ export async function runBrowserLocalVideoJob(params: {
     }
   };
 
-  // On Android APK, use ultra-fast native MediaExtractor+MediaMuxer stream cutter for long videos (>3m),
-  // large files (>45MB), or direct stream cuts without overlay/audio re-encode.
   const hasAnyReencodeFilter = Boolean(
     params.config.muteBacksound ||
       params.config.watermarkEnabled ||
       params.config.partTitleOverlayEnabled
   );
+  const browserMimeChoice = pickSupportedVideoMime();
   if (
     isCapacitorNative() &&
     params.sourceType !== 'demo' &&
     ((mp4Duration !== null && mp4Duration > 180) ||
       inputFile.size > 45 * 1024 * 1024 ||
-      !hasAnyReencodeFilter)
+      !hasAnyReencodeFilter ||
+      browserMimeChoice.ext !== 'mp4')
   ) {
     const fastResult = await tryNativeAndroidFastCut(mp4Duration || undefined);
     if (fastResult) {
@@ -1008,13 +1231,17 @@ export async function runBrowserLocalVideoJob(params: {
       : (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   let sharedAudioCtx: AudioContext | null = params.audioContext || null;
   const releaseWakeLock = await acquireScreenWakeLock();
+  const stopWebBgService = await startNativeBackgroundKeepAlive(
+    'Memproses Video ReelsCutter',
+    'Merender audio, watermark & pemotongan video...',
+    20
+  );
 
   try {
     const video = document.createElement('video');
     video.src = videoUrl;
     video.playsInline = true;
     video.preload = 'metadata';
-    // Must stay unmuted when wired to AudioContext.createMediaElementSource (audio goes to MediaStreamDestination, not speaker)
     video.muted = false;
     video.volume = 1;
 
@@ -1060,7 +1287,6 @@ export async function runBrowserLocalVideoJob(params: {
       };
     });
 
-    // Resolve WebM Infinity duration by seeking to far end briefly
     if (video.duration === Infinity) {
       await new Promise<void>((resolve) => {
         let doneInf = false;
@@ -1096,7 +1322,7 @@ export async function runBrowserLocalVideoJob(params: {
         : mp4Duration && mp4Duration > 0
           ? mp4Duration
           : params.sourceType === 'demo'
-            ? 4
+            ? 36
             : 0;
 
     if (totalDuration <= 0) {
@@ -1105,8 +1331,6 @@ export async function runBrowserLocalVideoJob(params: {
       );
     }
 
-    // If video metadata turns out to be > 3 minutes (e.g. MKV/WebM or compressed 3h video < 45MB),
-    // switch to native Android fast cutter rather than blocking WebView for hours.
     if (isCapacitorNative() && params.sourceType !== 'demo' && totalDuration > 180) {
       const fastResult = await tryNativeAndroidFastCut(totalDuration);
       if (fastResult) {
@@ -1127,7 +1351,6 @@ export async function runBrowserLocalVideoJob(params: {
     const ctx = canvas.getContext('2d')!;
     const { mimeType: preferredMime } = pickSupportedVideoMime();
 
-    // Wire Web Audio API once per HTMLVideoElement so BOTH Audio Asli & Auto Mute Backsound (vocal focus) keep clear voice audio
     let sharedAudioDest: MediaStreamAudioDestinationNode | null = null;
     let fallbackVideoCaptureStream = false;
     try {
@@ -1140,7 +1363,6 @@ export async function runBrowserLocalVideoJob(params: {
         sharedAudioDest = sharedAudioCtx.createMediaStreamDestination();
 
         if (params.config.muteBacksound) {
-          // Attenuate bass & bright music while preserving & boosting human speech frequencies
           const isStrict = params.config.vocalMode === 'strict';
           const highpass = sharedAudioCtx.createBiquadFilter();
           highpass.type = 'highpass';
@@ -1189,7 +1411,6 @@ export async function runBrowserLocalVideoJob(params: {
               .connect(sharedAudioDest);
           }
         } else {
-          // Audio Asli: full stereo passthrough to recorded stream
           const passthrough = sharedAudioCtx.createGain();
           passthrough.gain.value = 1.0;
           srcNode.connect(passthrough).connect(sharedAudioDest);
@@ -1295,7 +1516,6 @@ export async function runBrowserLocalVideoJob(params: {
       try {
         await video.play();
       } catch {
-        // Fallback only if browser strictly blocks unmuted autoplay
         video.muted = true;
         await video.play().catch(() => undefined);
       }
@@ -1310,11 +1530,19 @@ export async function runBrowserLocalVideoJob(params: {
         const partElapsed = Math.max(0, Math.min(segDur, video.currentTime - startTime));
         const partRatio = Math.min(1, partElapsed / Math.max(0.25, segDur));
         const livePct = Math.min(96, Math.round(partBasePct + partRatio * partSpanPct));
+        const label = `Memproses Part ${partNumber}/${totalParts} (${Math.round(partElapsed)}d / ${Math.round(segDur)}d)...`;
+        if (isCapacitorNative()) {
+          void MediaSaveCut.updateBackgroundKeepAlive({
+            title: 'Memproses Video ReelsCutter',
+            text: label,
+            progress: livePct,
+          }).catch(() => undefined);
+        }
         params.onJobUpdate(
           makeBaseJob({
             status: 'processing',
             progress: livePct,
-            stepLabel: `Memproses Part ${partNumber}/${totalParts} (${Math.round(partElapsed)}d / ${Math.round(segDur)}d)...`,
+            stepLabel: label,
             metadata: {
               title: sourceTitle,
               duration: totalDuration,
@@ -1333,7 +1561,6 @@ export async function runBrowserLocalVideoJob(params: {
       await new Promise<void>((resolve) => {
         let rafId = 0;
         let finished = false;
-        let pausedByMinimize = false;
         let lastFrameAt = Date.now();
         const shouldFinishSegment = () => {
           const wallElapsed = Date.now() - playStartedAt;
@@ -1348,7 +1575,7 @@ export async function runBrowserLocalVideoJob(params: {
           finished = true;
           video.pause();
           video.removeEventListener('ended', onEnded);
-          document.removeEventListener('visibilitychange', handleBgToggle);
+          document.removeEventListener('visibilitychange', handleBgResume);
           cancelAnimationFrame(rafId);
           window.clearInterval(guardTimer);
           resolve();
@@ -1358,55 +1585,32 @@ export async function runBrowserLocalVideoJob(params: {
             finishSegment();
           }
         };
-        const handleBgToggle = () => {
+        // Keep processing continuously in background; if browser OS forced pause, immediately auto-resume!
+        const handleBgResume = () => {
           if (finished) return;
-          if (document.hidden) {
-            pausedByMinimize = true;
-            video.pause();
-            if (recorder.state === 'recording') {
-              try {
-                recorder.pause();
-              } catch {
-                // ignore if pause unsupported
-              }
+          if (sharedAudioCtx?.state === 'suspended') {
+            void sharedAudioCtx.resume().catch(() => undefined);
+          }
+          if (recorder.state === 'paused') {
+            try {
+              recorder.resume();
+            } catch {
+              // ignore
             }
-            params.onJobUpdate(
-              makeBaseJob({
-                status: 'processing',
-                progress: Math.min(96, Math.round(partBasePct)),
-                stepLabel: `Dijeda saat APK diminimize (Part ${partNumber}/${totalParts}) — lanjut otomatis saat dibuka...`,
-                metadata: {
-                  title: sourceTitle,
-                  duration: totalDuration,
-                  width,
-                  height,
-                  hasAudio: true,
-                  audioChannels: 2,
-                  estimatedSegments: totalParts,
-                },
-                segments: [...segments],
-              })
-            );
-          } else if (pausedByMinimize) {
-            pausedByMinimize = false;
-            if (sharedAudioCtx?.state === 'suspended') {
-              void sharedAudioCtx.resume().catch(() => undefined);
-            }
-            if (recorder.state === 'paused') {
-              try {
-                recorder.resume();
-              } catch {
-                // ignore
-              }
-            }
+          }
+          if (video.paused && !video.ended && video.currentTime < endTime - 0.1) {
             void video.play().catch(() => undefined);
           }
         };
-        document.addEventListener('visibilitychange', handleBgToggle);
+        document.addEventListener('visibilitychange', handleBgResume);
         video.addEventListener('ended', onEnded);
+        // Interval keeps rendering continuously even when screen/tab is minimized
         const guardTimer = window.setInterval(() => {
-          if (pausedByMinimize || document.hidden) return;
-          if (Date.now() - lastFrameAt > 120 && !finished) {
+          if (finished) return;
+          if (video.paused && !video.ended && video.currentTime < endTime - 0.15) {
+            void video.play().catch(() => undefined);
+          }
+          if (Date.now() - lastFrameAt > 36) {
             ctx.drawImage(video, 0, 0, width, height);
             drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
             lastFrameAt = Date.now();
@@ -1415,18 +1619,16 @@ export async function runBrowserLocalVideoJob(params: {
           if (shouldFinishSegment()) {
             finishSegment();
           }
-        }, 120);
+        }, 42);
         const pump = () => {
           if (finished) return;
-          if (!pausedByMinimize && !document.hidden) {
-            ctx.drawImage(video, 0, 0, width, height);
-            drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
-            lastFrameAt = Date.now();
-            emitRenderProgress();
-            if (shouldFinishSegment()) {
-              finishSegment();
-              return;
-            }
+          ctx.drawImage(video, 0, 0, width, height);
+          drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
+          lastFrameAt = Date.now();
+          emitRenderProgress();
+          if (shouldFinishSegment()) {
+            finishSegment();
+            return;
           }
           rafId = requestAnimationFrame(pump);
         };
@@ -1440,12 +1642,57 @@ export async function runBrowserLocalVideoJob(params: {
         });
       }
 
-      // Only stop the canvas video tracks; keep sharedAudioDest track alive for subsequent parts
       canvasStream.getVideoTracks().forEach((t) => t.stop());
 
       const blob = new Blob(chunks, { type: activeMimeType });
-      const segUrl = URL.createObjectURL(blob);
       const filename = `${sourceTitle.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Part_${String(partNumber).padStart(2, '0')}.${activeExt}`;
+
+      let nativeUri: string | undefined;
+      let finalSizeBytes = blob.size;
+      let streamUrl = '';
+      let downloadUrl = '';
+
+      if (
+        isCapacitorNative() &&
+        activeExt === 'mp4' &&
+        blob.size > 0 &&
+        Capacitor.isPluginAvailable('Filesystem')
+      ) {
+        const tmpNormName = `rc_norm_in_${jobId}_p${partNumber}.mp4`;
+        try {
+          const rawStageUri = await stageInputBlobToNativeCache(
+            blob,
+            tmpNormName,
+            () => undefined
+          );
+          const norm = await MediaSaveCut.normalizeMp4({
+            uri: rawStageUri,
+            filename,
+            jobId,
+          });
+          await Filesystem.deleteFile({
+            path: tmpNormName,
+            directory: Directory.Cache,
+          }).catch(() => undefined);
+          if (norm?.uri) {
+            nativeUri = norm.uri;
+            finalSizeBytes = norm.sizeBytes || blob.size;
+            streamUrl = Capacitor.convertFileSrc(norm.uri);
+            downloadUrl = norm.uri;
+          }
+        } catch {
+          await Filesystem.deleteFile({
+            path: tmpNormName,
+            directory: Directory.Cache,
+          }).catch(() => undefined);
+        }
+      }
+
+      if (!streamUrl) {
+        const segUrl = URL.createObjectURL(blob);
+        streamUrl = segUrl;
+        downloadUrl = segUrl;
+      }
 
       segments.push({
         index: partNumber,
@@ -1453,9 +1700,10 @@ export async function runBrowserLocalVideoJob(params: {
         startTime,
         endTime,
         duration: segDur,
-        sizeBytes: blob.size,
-        streamUrl: segUrl,
-        downloadUrl: segUrl,
+        sizeBytes: finalSizeBytes,
+        streamUrl,
+        downloadUrl,
+        ...(nativeUri ? { nativeUri } : {}),
       });
     }
 
@@ -1480,6 +1728,7 @@ export async function runBrowserLocalVideoJob(params: {
     params.onJobUpdate(completed);
     return completed;
   } finally {
+    await stopWebBgService();
     releaseWakeLock();
     if (sharedAudioCtx) {
       await sharedAudioCtx.close().catch(() => undefined);

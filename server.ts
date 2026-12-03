@@ -508,6 +508,7 @@ async function startServer(): Promise<void> {
         customerContact: req.body?.customerContact,
         dailyLimit:
           req.body?.dailyLimit !== undefined ? Number(req.body.dailyLimit) : undefined,
+        resetQuota: Boolean(req.body?.resetQuota),
         notes: req.body?.notes,
       });
       res.json({ license: updated });

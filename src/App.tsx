@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
   FileAudio,
@@ -15,15 +17,16 @@ import {
   RotateCcw,
   Scissors,
   ShieldCheck,
+  Sparkles,
   Tag,
   Trash2,
   Type,
   Upload,
   VolumeX,
-  AlertCircle,
 } from 'lucide-react';
 import {
   ActiveLicenseSession,
+  PipelineConfig,
   PublicLicenseInfo,
   SourceType,
   VideoJob,
@@ -53,13 +56,130 @@ import {
 } from './utils/apiBase';
 import {
   fetchFacebookVideoFile,
+  fetchFacebookVideoNative,
+  listNativeBackgroundJobs,
+  mapNativeCutSegments,
+  pollNativeCutJobUntilDone,
+  pollNativeFbDownloadUntilDone,
   runBrowserLocalVideoJob,
-  waitForForeground,
 } from './utils/browserVideoProcessor';
 import { getDeviceIdentity } from './utils/deviceFingerprint';
 
 const LICENSE_STORAGE_KEY = 'rc_license_auth_v1';
 const STUDIO_DRAFT_STORAGE_KEY = 'rc_studio_draft_v1';
+const LOCAL_JOBS_STORAGE_KEY = 'rc_local_jobs_v1';
+const ACTIVE_JOB_ID_STORAGE_KEY = 'rc_active_job_id_v1';
+const PENDING_FB_JOB_STORAGE_KEY = 'rc_pending_fb_job_v1';
+
+interface PendingFbPipelineJob {
+  jobId: string;
+  createdAt: string;
+  fbTitle: string;
+  config: PipelineConfig;
+}
+
+function readStoredPendingFbJob(): PendingFbPipelineJob | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(PENDING_FB_JOB_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingFbPipelineJob;
+    return parsed?.jobId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPendingFbJob(item: PendingFbPipelineJob | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!item) {
+      localStorage.removeItem(PENDING_FB_JOB_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PENDING_FB_JOB_STORAGE_KEY, JSON.stringify(item));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredLocalJobs(): VideoJob[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(LOCAL_JOBS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as VideoJob[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((job) => {
+        const rehydratedSegments = (job.segments || [])
+          .filter((s) => Boolean(s.nativeUri) || (s.streamUrl && !s.streamUrl.startsWith('blob:')))
+          .map((s) =>
+            s.nativeUri && isCapacitorNative()
+              ? {
+                  ...s,
+                  streamUrl: Capacitor.convertFileSrc(s.nativeUri),
+                  downloadUrl: s.nativeUri,
+                }
+              : s
+          );
+        if (job.status === 'completed' && rehydratedSegments.length === 0) {
+          return null;
+        }
+        return {
+          ...job,
+          segments: rehydratedSegments,
+        };
+      })
+      .filter((j): j is VideoJob => Boolean(j));
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredLocalJobs(allJobs: VideoJob[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const localOnly = allJobs
+      .filter((j) => j.id.startsWith('local-'))
+      .slice(0, 8)
+      .map((j) => ({
+        ...j,
+        segments: (j.segments || [])
+          .filter((s) => Boolean(s.nativeUri) || (s.streamUrl && !s.streamUrl.startsWith('blob:')))
+          .map((s) => ({
+            ...s,
+            streamUrl: s.nativeUri ? s.nativeUri : s.streamUrl,
+            downloadUrl: s.nativeUri ? s.nativeUri : s.downloadUrl,
+          })),
+      }));
+    localStorage.setItem(LOCAL_JOBS_STORAGE_KEY, JSON.stringify(localOnly));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readStoredActiveJobId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return localStorage.getItem(ACTIVE_JOB_ID_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActiveJobId(jobId: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!jobId) {
+      localStorage.removeItem(ACTIVE_JOB_ID_STORAGE_KEY);
+    } else {
+      localStorage.setItem(ACTIVE_JOB_ID_STORAGE_KEY, jobId);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 interface CapacitorMediaSavePlugin {
   saveVideoToGallery: (opts: {
@@ -72,6 +192,16 @@ interface CapacitorMediaSavePlugin {
     mimeType?: string;
     caption?: string;
   }) => Promise<{ launched?: string; activity?: string }>;
+  normalizeMp4?: (opts: {
+    uri: string;
+    filename?: string;
+    jobId?: string;
+  }) => Promise<{
+    uri: string;
+    sizeBytes?: number;
+    durationSec?: number;
+    normalized?: boolean;
+  }>;
   cleanupCutJob?: (opts: { jobId: string }) => Promise<{ cleaned?: boolean }>;
 }
 
@@ -355,12 +485,21 @@ export default function App() {
 
   const activeStudioBearer = licenseToken || adminToken;
 
-  // Active job & history state
-  const [jobs, setJobs] = useState<VideoJob[]>([]);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  // Active job & history state (persisted so minimizing/reopening never loses active or native results)
+  const [jobs, setJobs] = useState<VideoJob[]>(() => readStoredLocalJobs());
+  const [activeJobId, setActiveJobId] = useState<string | null>(() => readStoredActiveJobId());
   const [selectedSegmentIndex, setSelectedSegmentIndex] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const reattachingJobIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    writeStoredLocalJobs(jobs);
+  }, [jobs]);
+
+  useEffect(() => {
+    writeStoredActiveJobId(activeJobId);
+  }, [activeJobId]);
 
   // Auto-SEO & FB Reels upload helper state
   const [seoBaseTitles, setSeoBaseTitles] = useState<Record<string, string>>({});
@@ -652,118 +791,96 @@ export default function App() {
       let offset = 0;
       let totalSize = seg.sizeBytes || 0;
       let retries = 0;
-      const MAX_RETRIES = 10;
-      let wentToBackground = false;
-      const trackBg = () => {
-        if (typeof document !== 'undefined' && document.hidden) {
-          wentToBackground = true;
-        }
-      };
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', trackBg);
-      }
+      const MAX_RETRIES = 14;
 
-      try {
-        while (true) {
-          await waitForForeground();
-          wentToBackground = false;
-          const endByte =
-            totalSize > 0
-              ? Math.min(totalSize - 1, offset + CHUNK_SIZE - 1)
-              : offset + CHUNK_SIZE - 1;
+      while (true) {
+        const endByte =
+          totalSize > 0
+            ? Math.min(totalSize - 1, offset + CHUNK_SIZE - 1)
+            : offset + CHUNK_SIZE - 1;
 
-          try {
-            const resp = await fetch(apiUrl(seg.streamUrl), {
-              headers: {
-                Range: `bytes=${offset}-${endByte}`,
-                ...(activeStudioBearer ? { Authorization: `Bearer ${activeStudioBearer}` } : {}),
-              },
-              cache: 'no-store',
+        try {
+          const resp = await fetch(apiUrl(seg.streamUrl), {
+            headers: {
+              Range: `bytes=${offset}-${endByte}`,
+              ...(activeStudioBearer ? { Authorization: `Bearer ${activeStudioBearer}` } : {}),
+            },
+            cache: 'no-store',
+          });
+
+          if (resp.status !== 206 && resp.status !== 200) {
+            if (resp.status === 416 && totalSize > 0 && offset >= totalSize) {
+              break;
+            }
+            let errMsg = `Gagal mengunduh segmen (HTTP ${resp.status}).`;
+            try {
+              const errJson = (await resp.json()) as { error?: string };
+              if (errJson?.error) errMsg = errJson.error;
+            } catch {
+              // ignore non-json
+            }
+            throw new Error(errMsg);
+          }
+
+          const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('video/')) {
+            throw new Error('Respons server bukan file video MP4 yang valid.');
+          }
+
+          if (resp.status === 206) {
+            const contentRange = resp.headers.get('content-range') || '';
+            const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+            if (match) {
+              totalSize = Number(match[3]);
+            }
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength === 0) break;
+            chunks.push(buf);
+            offset += buf.byteLength;
+            retries = 0;
+
+            const pct =
+              totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 50;
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Mengunduh Part ${String(seg.index).padStart(2, '0')} (${pct}% · ${(
+                offset /
+                (1024 * 1024)
+              ).toFixed(1)} MB)...`,
+              pct,
             });
 
-            if (resp.status !== 206 && resp.status !== 200) {
-              if (resp.status === 416 && totalSize > 0 && offset >= totalSize) {
-                break;
-              }
-              let errMsg = `Gagal mengunduh segmen (HTTP ${resp.status}).`;
-              try {
-                const errJson = (await resp.json()) as { error?: string };
-                if (errJson?.error) errMsg = errJson.error;
-              } catch {
-                // ignore non-json
-              }
-              throw new Error(errMsg);
+            if (totalSize > 0 && offset >= totalSize) {
+              break;
             }
-
-            const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-            if (!contentType.includes('video/')) {
-              throw new Error('Respons server bukan file video MP4 yang valid.');
-            }
-
-            if (resp.status === 206) {
-              const contentRange = resp.headers.get('content-range') || '';
-              const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
-              if (match) {
-                totalSize = Number(match[3]);
-              }
-              const buf = await resp.arrayBuffer();
-              if (buf.byteLength === 0) break;
-              chunks.push(buf);
-              offset += buf.byteLength;
-              retries = 0;
-
-              const pct =
-                totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 50;
-              setDownloadProgress({
-                key: keyMarker,
-                label: `Mengunduh Part ${String(seg.index).padStart(2, '0')} (${pct}% · ${(
-                  offset /
-                  (1024 * 1024)
-                ).toFixed(1)} MB)...`,
-                pct,
-              });
-
-              if (totalSize > 0 && offset >= totalSize) {
-                break;
-              }
-              continue;
-            }
-
-            // Full 200 OK fallback (server ignored Range): replace any partial buffer cleanly
-            const len = Number(resp.headers.get('content-length') || 0);
-            if (len > 0) totalSize = len;
-            const buf = await resp.arrayBuffer();
-            chunks.length = 0;
-            if (buf.byteLength > 0) {
-              chunks.push(buf);
-            }
-            offset = buf.byteLength;
-            break;
-          } catch (err) {
-            retries += 1;
-            const wasHidden = typeof document !== 'undefined' && document.hidden;
-            const isNetworkAbort =
-              err instanceof TypeError ||
-              (err instanceof Error && err.name === 'AbortError');
-            if (
-              retries <= MAX_RETRIES &&
-              (wasHidden || wentToBackground || offset > 0 || isNetworkAbort)
-            ) {
-              setDownloadProgress({
-                key: keyMarker,
-                label: `Unduhan dijeda saat APK diminimize (${(offset / (1024 * 1024)).toFixed(1)} MB) — lanjut otomatis...`,
-                pct: totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 10,
-              });
-              await waitForForeground();
-              await new Promise<void>((r) => window.setTimeout(r, 600));
-              continue;
-            }
-            throw err;
+            continue;
           }
-        }
-      } finally {
-        if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', trackBg);
+
+          // Full 200 OK fallback (server ignored Range): replace any partial buffer cleanly
+          const len = Number(resp.headers.get('content-length') || 0);
+          if (len > 0) totalSize = len;
+          const buf = await resp.arrayBuffer();
+          chunks.length = 0;
+          if (buf.byteLength > 0) {
+            chunks.push(buf);
+          }
+          offset = buf.byteLength;
+          break;
+        } catch (err) {
+          retries += 1;
+          const isNetworkAbort =
+            err instanceof TypeError ||
+            (err instanceof Error && err.name === 'AbortError');
+          if (retries <= MAX_RETRIES && (offset > 0 || isNetworkAbort)) {
+            setDownloadProgress({
+              key: keyMarker,
+              label: `Menyambung ulang unduhan (${(offset / (1024 * 1024)).toFixed(1)} MB tersimpan)...`,
+              pct: totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 10,
+            });
+            await new Promise<void>((r) => window.setTimeout(r, 850));
+            continue;
+          }
+          throw err;
         }
       }
 
@@ -870,8 +987,11 @@ export default function App() {
           return;
         }
         const { blob, outName } = await fetchSegmentBlob(seg, seo.filename, uploadMarker);
-        const mime =
+        const rawMime =
           blob.type || (outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
+        const mime =
+          rawMime.split(';')[0].trim().toLowerCase() ||
+          (outName.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4');
         if (isCapacitorNative() && Capacitor.isPluginAvailable('Filesystem')) {
           setDownloadProgress({
             key: uploadMarker,
@@ -892,9 +1012,24 @@ export default function App() {
             }
           );
           if (fileUri) {
+            let finalShareUri = fileUri;
+            if (mime === 'video/mp4' && MediaSave.normalizeMp4) {
+              try {
+                const norm = await MediaSave.normalizeMp4({
+                  uri: fileUri,
+                  filename: outName,
+                  jobId: activeJob.id,
+                });
+                if (norm?.normalized && norm.uri) {
+                  finalShareUri = norm.uri;
+                }
+              } catch {
+                // fallback to original cached fileUri
+              }
+            }
             try {
               const res = await MediaSave.shareToFacebookReels({
-                uri: fileUri,
+                uri: finalShareUri,
                 mimeType: mime,
                 caption: seo.fullText,
               });
@@ -909,7 +1044,7 @@ export default function App() {
                 await Share.share({
                   title: seo.title,
                   text: seo.fullText,
-                  files: [fileUri],
+                  files: [finalShareUri],
                   dialogTitle: 'Pilih Facebook → Reels untuk Upload Video',
                 });
                 setDownloadNotice(
@@ -1118,7 +1253,269 @@ export default function App() {
     }
   }, [activeStudioBearer, fetchJobs]);
 
-  // Poll active job while processing on Node.js backend
+  const upsertLocalJobState = useCallback((job: VideoJob) => {
+    setActiveJobId((curr) => curr || job.id);
+    setJobs((prev) => {
+      const exists = prev.some((j) => j.id === job.id);
+      return exists ? prev.map((j) => (j.id === job.id ? job : j)) : [job, ...prev];
+    });
+  }, []);
+
+  // Re-attach cleanly to Android ForegroundService background jobs after minimize/exit/reopen
+  const syncNativeBackgroundJobs = useCallback(async () => {
+    if (!isCapacitorNative() || !activeStudioBearer) return;
+    try {
+      const nativeState = await listNativeBackgroundJobs();
+      const pendingFb = readStoredPendingFbJob();
+      const fallbackConfig: PipelineConfig = pendingFb?.config || {
+        sourceType,
+        autoCut,
+        cutIntervalMinutes: cutIntervalSeconds / 60,
+        cutIntervalSeconds,
+        muteBacksound,
+        vocalMode,
+        watermarkEnabled,
+        watermarkText,
+        watermarkPosition,
+        watermarkOpacity,
+        hasCustomLogo: false,
+        partTitleOverlayEnabled,
+        partTitleOverlayText: partTitleOverlayText.trim() || undefined,
+      };
+
+      const activeCutIds = new Set<string>();
+      for (const cut of nativeState.cuts || []) {
+        const jId = cut.jobId || '';
+        if (!jId) continue;
+        activeCutIds.add(jId);
+        const segs = mapNativeCutSegments(cut.segments);
+        const cfg = pendingFb?.jobId === jId ? pendingFb.config : fallbackConfig;
+        const jobTitle = cut.title || pendingFb?.fbTitle || 'Video ReelsCutter';
+        const jobCreatedAt = cut.createdAt || pendingFb?.createdAt || new Date().toISOString();
+
+        if (cut.status === 'completed' && segs.length > 0) {
+          if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
+          upsertLocalJobState({
+            id: jId,
+            createdAt: jobCreatedAt,
+            status: 'completed',
+            progress: 100,
+            stepLabel: cut.stepLabel || `Selesai memotong ${segs.length} bagian!`,
+            config: cfg,
+            metadata: {
+              title: jobTitle,
+              duration: cut.durationSec || 0,
+              width: cut.width || 720,
+              height: cut.height || 1280,
+              hasAudio: true,
+              audioChannels: 2,
+              estimatedSegments: segs.length,
+            },
+            segments: segs,
+          });
+          setSelectedSegmentIndex((curr) => curr ?? segs[0]?.index ?? null);
+        } else if (cut.status === 'error') {
+          if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
+          upsertLocalJobState({
+            id: jId,
+            createdAt: jobCreatedAt,
+            status: 'error',
+            progress: 0,
+            stepLabel: 'Pemrosesan video gagal',
+            errorMessage: cut.error || 'Pemrosesan video di perangkat gagal.',
+            config: cfg,
+            segments: [],
+          });
+        } else if (cut.status === 'processing' && !reattachingJobIdsRef.current.has(`cut:${jId}`)) {
+          reattachingJobIdsRef.current.add(`cut:${jId}`);
+          setActiveJobId(jId);
+          upsertLocalJobState({
+            id: jId,
+            createdAt: jobCreatedAt,
+            status: 'processing',
+            progress: Math.min(97, Math.max(36, 36 + Math.round((cut.progress || 0) * 0.6))),
+            stepLabel: cut.stepLabel || 'Melanjutkan pemotongan latar belakang...',
+            config: cfg,
+            metadata: {
+              title: jobTitle,
+              duration: cut.durationSec || 0,
+              width: cut.width || 720,
+              height: cut.height || 1280,
+              hasAudio: true,
+              audioChannels: 2,
+              estimatedSegments: cut.estimatedSegments || 1,
+            },
+            segments: segs,
+          });
+
+          void pollNativeCutJobUntilDone({
+            jobId: jId,
+            createdAt: jobCreatedAt,
+            sourceTitle: jobTitle,
+            config: cfg,
+            knownDuration: cut.durationSec,
+            knownWidth: cut.width,
+            knownHeight: cut.height,
+            knownParts: cut.estimatedSegments,
+            onJobUpdate: upsertLocalJobState,
+          })
+            .then((finished) => {
+              if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
+              if (finished.segments.length > 0) {
+                setSelectedSegmentIndex((curr) => curr ?? finished.segments[0].index);
+              }
+            })
+            .catch((err) => {
+              if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
+              upsertLocalJobState({
+                id: jId,
+                createdAt: jobCreatedAt,
+                status: 'error',
+                progress: 0,
+                stepLabel: 'Pemrosesan video gagal',
+                errorMessage: err instanceof Error ? err.message : 'Gagal memproses video.',
+                config: cfg,
+                segments: [],
+              });
+            })
+            .finally(() => {
+              reattachingJobIdsRef.current.delete(`cut:${jId}`);
+            });
+        }
+      }
+
+      for (const dl of nativeState.downloads || []) {
+        const jId = dl.jobId || '';
+        if (!jId || activeCutIds.has(jId)) continue;
+        if (reattachingJobIdsRef.current.has(`dl:${jId}`)) continue;
+        const cfg = pendingFb?.jobId === jId ? pendingFb.config : { ...fallbackConfig, sourceType: 'facebook' as SourceType };
+        const dlTitle = dl.title || pendingFb?.fbTitle || 'Video Facebook Reels';
+        const dlCreated = dl.createdAt || pendingFb?.createdAt || new Date().toISOString();
+
+        if (dl.status === 'error') {
+          if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
+          upsertLocalJobState({
+            id: jId,
+            createdAt: dlCreated,
+            status: 'error',
+            progress: 0,
+            stepLabel: 'Gagal mengunduh video Facebook',
+            errorMessage: dl.error || 'Gagal mengunduh video dari Facebook.',
+            config: cfg,
+            segments: [],
+          });
+          continue;
+        }
+
+        reattachingJobIdsRef.current.add(`dl:${jId}`);
+        setActiveJobId(jId);
+        void (async () => {
+          try {
+            let fileUri = dl.fileUri || '';
+            let totalBytes = dl.totalBytes || dl.loadedBytes || 0;
+            if (dl.status === 'downloading' || !fileUri) {
+              const doneDl = await pollNativeFbDownloadUntilDone({
+                jobId: jId,
+                onProgress: (loadedMb, pct, statusNote) => {
+                  const mappedProgress =
+                    pct >= 0
+                      ? Math.min(28, 8 + Math.round((pct / 100) * 20))
+                      : Math.min(28, 8 + Math.round(20 * (1 - Math.exp(-loadedMb / 10))));
+                  upsertLocalJobState({
+                    id: jId,
+                    createdAt: dlCreated,
+                    status: 'downloading',
+                    progress: mappedProgress,
+                    stepLabel:
+                      statusNote ||
+                      (pct >= 0
+                        ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
+                        : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`),
+                    config: cfg,
+                    metadata: {
+                      title: dlTitle,
+                      duration: 0,
+                      width: 720,
+                      height: 1280,
+                      hasAudio: true,
+                      audioChannels: 2,
+                      estimatedSegments: 1,
+                    },
+                    segments: [],
+                  });
+                },
+              });
+              fileUri = doneDl.fileUri;
+              totalBytes = doneDl.totalBytes;
+            }
+            const finished = await runBrowserLocalVideoJob({
+              sourceType: 'facebook',
+              videoFile: null,
+              nativeSourceUri: fileUri,
+              nativeSourceSizeBytes: totalBytes,
+              watermarkLogoFile: null,
+              config: cfg,
+              existingJobId: jId,
+              sourceTitle: dlTitle,
+              onJobUpdate: upsertLocalJobState,
+            });
+            writeStoredPendingFbJob(null);
+            if (finished.segments.length > 0) {
+              setSelectedSegmentIndex((curr) => curr ?? finished.segments[0].index);
+            }
+          } catch (err) {
+            writeStoredPendingFbJob(null);
+            upsertLocalJobState({
+              id: jId,
+              createdAt: dlCreated,
+              status: 'error',
+              progress: 0,
+              stepLabel: 'Proses latar belakang gagal',
+              errorMessage: err instanceof Error ? err.message : 'Gagal melanjutkan proses video.',
+              config: cfg,
+              segments: [],
+            });
+          } finally {
+            reattachingJobIdsRef.current.delete(`dl:${jId}`);
+          }
+        })();
+      }
+    } catch {
+      // ignore on older APK without native background query
+    }
+  }, [
+    activeStudioBearer,
+    autoCut,
+    cutIntervalSeconds,
+    muteBacksound,
+    partTitleOverlayEnabled,
+    partTitleOverlayText,
+    sourceType,
+    upsertLocalJobState,
+    vocalMode,
+    watermarkEnabled,
+    watermarkOpacity,
+    watermarkPosition,
+    watermarkText,
+  ]);
+
+  useEffect(() => {
+    if (!activeStudioBearer || !isCapacitorNative()) return;
+    void syncNativeBackgroundJobs();
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        void syncNativeBackgroundJobs();
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('pageshow', onResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('pageshow', onResume);
+    };
+  }, [activeStudioBearer, syncNativeBackgroundJobs]);
+
+  // Poll active job while processing on Node.js backend, plus resume-check on visibility regain
   useEffect(() => {
     if (!activeJob || !activeStudioBearer || !hasVideoBackendServer()) return;
     if (activeJob.id.startsWith('local-')) return;
@@ -1129,7 +1526,7 @@ export default function App() {
       activeJob.status === 'processing';
     if (!isRunning) return;
 
-    const timer = window.setInterval(async () => {
+    const pollOnce = async () => {
       try {
         const resp = await fetch(apiUrl(`/api/jobs/${activeJob.id}`), {
           headers: { Authorization: `Bearer ${activeStudioBearer}` },
@@ -1147,9 +1544,20 @@ export default function App() {
       } catch {
         // ignore transient poll error
       }
-    }, 900);
+    };
 
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => void pollOnce(), 900);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void pollOnce();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [activeJob, activeStudioBearer]);
 
   const handleProbeFacebook = async () => {
@@ -1318,6 +1726,8 @@ export default function App() {
         };
 
         let localVideoFile: File | null = videoFile;
+        let nativeSourceUri: string | undefined;
+        let nativeSourceSizeBytes: number | undefined;
         let fbLocalJobId: string | undefined;
         let fbTitle: string | undefined;
         const localCreatedAt = new Date().toISOString();
@@ -1408,10 +1818,16 @@ export default function App() {
               title: fbTitle,
               thumbnailUrl: probeData.thumbnailUrl,
             });
+            writeStoredPendingFbJob({
+              jobId,
+              createdAt: localCreatedAt,
+              fbTitle,
+              config: localConfig,
+            });
             emitLocalJob(jobId, {
               status: 'downloading',
               progress: 8,
-              stepLabel: 'Mengunduh video Facebook...',
+              stepLabel: 'Mengunduh video Facebook di latar belakang...',
               metadata: {
                 title: fbTitle,
                 duration: 0,
@@ -1428,37 +1844,56 @@ export default function App() {
             const sep = proxyBase.includes('?') ? '&' : '?';
             const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(latestBearer)}`;
 
-            localVideoFile = await fetchFacebookVideoFile({
+            const handleDlProgress = (loadedMb: number, pct: number, statusNote?: string) => {
+              const mappedProgress =
+                pct >= 0
+                  ? Math.min(28, 8 + Math.round((pct / 100) * 20))
+                  : Math.min(28, 8 + Math.round(20 * (1 - Math.exp(-loadedMb / 10))));
+              emitLocalJob(jobId, {
+                status: 'downloading',
+                progress: mappedProgress,
+                stepLabel:
+                  statusNote ||
+                  (pct >= 0
+                    ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
+                    : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`),
+                metadata: {
+                  title: fbTitle!,
+                  duration: 0,
+                  width: 720,
+                  height: 1280,
+                  hasAudio: true,
+                  audioChannels: 2,
+                  estimatedSegments: 1,
+                },
+              });
+            };
+
+            const nativeDl = await fetchFacebookVideoNative({
+              jobId,
+              createdAt: localCreatedAt,
               proxyUrl,
               directUrl: probeData.videoUrl,
               title: fbTitle,
               token: latestBearer,
-              onProgress: (loadedMb, pct, statusNote) => {
-                const mappedProgress =
-                  pct >= 0
-                    ? Math.min(15, 8 + Math.round((pct / 100) * 7))
-                    : Math.min(15, 8 + Math.round(7 * (1 - Math.exp(-loadedMb / 8))));
-                emitLocalJob(jobId, {
-                  status: 'downloading',
-                  progress: mappedProgress,
-                  stepLabel:
-                    statusNote ||
-                    (pct >= 0
-                      ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
-                      : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`),
-                  metadata: {
-                    title: fbTitle!,
-                    duration: 0,
-                    width: 720,
-                    height: 1280,
-                    hasAudio: true,
-                    audioChannels: 2,
-                    estimatedSegments: 1,
-                  },
-                });
-              },
+              onProgress: handleDlProgress,
             });
+
+            if (nativeDl) {
+              nativeSourceUri = nativeDl.fileUri;
+              nativeSourceSizeBytes = nativeDl.totalBytes;
+              localVideoFile = null;
+            } else {
+              localVideoFile = await fetchFacebookVideoFile({
+                proxyUrl,
+                directUrl: probeData.videoUrl,
+                title: fbTitle,
+                token: latestBearer,
+                onProgress: handleDlProgress,
+              });
+            }
           } catch (fbErr) {
+            writeStoredPendingFbJob(null);
             const msg =
               fbErr instanceof Error && fbErr.message
                 ? fbErr.message
@@ -1480,6 +1915,8 @@ export default function App() {
           const finishedJob = await runBrowserLocalVideoJob({
             sourceType,
             videoFile: localVideoFile,
+            nativeSourceUri,
+            nativeSourceSizeBytes,
             watermarkLogoFile,
             config: localConfig,
             existingJobId: fbLocalJobId,
@@ -1495,10 +1932,12 @@ export default function App() {
               });
             },
           });
+          writeStoredPendingFbJob(null);
           if (finishedJob.segments.length > 0) {
             setSelectedSegmentIndex(finishedJob.segments[0].index);
           }
         } catch (runErr) {
+          writeStoredPendingFbJob(null);
           const msg =
             runErr instanceof Error && runErr.message
               ? runErr.message
@@ -1623,24 +2062,57 @@ export default function App() {
     }
   }, [watermarkPosition]);
 
-  const isJobRunning =
+  const isJobRunning = Boolean(
     activeJob &&
-    (activeJob.status === 'queued' ||
-      activeJob.status === 'downloading' ||
-      activeJob.status === 'analyzing' ||
-      activeJob.status === 'processing');
+      (activeJob.status === 'queued' ||
+        activeJob.status === 'downloading' ||
+        activeJob.status === 'analyzing' ||
+        activeJob.status === 'processing')
+  );
+
+  // Register active Web MediaSession so mobile browsers keep background workers prioritized
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      if (isJobRunning && activeJob) {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: activeJob.metadata?.title || 'ReelsCutter Memproses Video',
+          artist: activeJob.stepLabel || 'Proses latar belakang aktif',
+          album: 'ReelsCutter Studio',
+        });
+        navigator.mediaSession.playbackState = 'playing';
+      } else {
+        navigator.mediaSession.playbackState = 'none';
+      }
+    } catch {
+      // ignore unsupported MediaSession
+    }
+  }, [isJobRunning, activeJob]);
+
+  const currentPipelineStage = activeJob?.status === 'completed'
+    ? 4
+    : isJobRunning || submitting
+      ? 3
+      : (sourceType === 'facebook' && facebookUrl.trim()) || (sourceType === 'upload' && videoFile) || sourceType === 'demo'
+        ? 2
+        : 1;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: clean user-only navigation when in studio mode */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+      {/* Top Bar Contract: clean 3-zone sticky navigation */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90 shadow-2xs">
         <div className="max-w-[1320px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <span
+          <div
             onClick={handleBrandSecretTap}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 select-none"
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 select-none cursor-default"
           >
-            ReelsCutter
-          </span>
+            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-2xs">
+              <Film className="w-4 h-4 text-blue-400" />
+            </div>
+            <span className="font-display text-lg font-bold tracking-tight text-slate-900">
+              ReelsCutter
+            </span>
+          </div>
 
           {viewMode === 'studio' && activeStudioBearer ? (
             <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
@@ -1726,12 +2198,13 @@ export default function App() {
           />
         </main>
       ) : (
-      <main id="studio" className="flex-1 max-w-[1320px] w-full mx-auto px-6 py-8">
+      <main id="studio" className="flex-1 max-w-[1320px] w-full mx-auto px-6 py-8 rc-animate-in">
         {/* Page Heading */}
-        <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+        <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-xs font-medium text-slate-500 mb-1.5">
-              ReelsCutter · Powered by{' '}
+            <p className="text-xs font-medium text-slate-500 mb-1.5 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>ReelsCutter · Powered by</span>
               <a
                 href="https://limopancer.com"
                 target="_blank"
@@ -1750,11 +2223,13 @@ export default function App() {
             </p>
           </div>
 
-          <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center gap-3 tabular-nums">
+          <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-3 tabular-nums shadow-2xs">
             {licenseSession ? (
               <>
-                <span>
-                  Lisensi: <strong className="font-mono text-slate-900">{licenseSession.key}</strong>
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Lisensi:</span>
+                  <strong className="font-mono text-slate-900">{licenseSession.key}</strong>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>Sisa {licenseSession.daysRemaining} hari</span>
@@ -1769,15 +2244,19 @@ export default function App() {
                     clearLicenseAuth();
                     setJobs([]);
                     setActiveJobId(null);
+                    writeStoredLocalJobs([]);
                   }}
-                  className="text-red-600 hover:underline font-medium cursor-pointer"
+                  className="text-red-600 hover:underline font-semibold cursor-pointer"
                 >
                   Keluar Lisensi
                 </button>
               </>
             ) : (
               <>
-                <span className="font-semibold text-blue-700">Mode Admin Aktif</span>
+                <span className="font-semibold text-blue-700 inline-flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Mode Admin Aktif</span>
+                </span>
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
@@ -1791,8 +2270,47 @@ export default function App() {
           </div>
         </div>
 
+        {/* Interactive 4-Step Pipeline Overview Bar */}
+        <div className="mb-7 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          {[
+            { step: 1, label: 'Sumber Video', icon: Link2 },
+            { step: 2, label: 'Atur Potong & Audio', icon: Scissors },
+            { step: 3, label: 'Proses Latar Belakang', icon: Cpu },
+            { step: 4, label: 'Siap Upload Reels', icon: CheckCircle2 },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = currentPipelineStage === item.step;
+            const passed = currentPipelineStage > item.step;
+            return (
+              <div
+                key={item.step}
+                className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center gap-2.5 transition-all ${
+                  active
+                    ? 'bg-blue-50/90 border-blue-600 text-blue-950 font-semibold shadow-2xs'
+                    : passed
+                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 font-medium'
+                      : 'bg-white border-slate-200 text-slate-600'
+                }`}
+              >
+                <div
+                  className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                    active
+                      ? 'bg-blue-600 text-white'
+                      : passed
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-100 text-slate-500'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                </div>
+                <span className="truncate">{item.step}. {item.label}</span>
+              </div>
+            );
+          })}
+        </div>
+
         {publicInfo.announcement && (
-          <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3 text-xs text-amber-950">
+          <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3 text-xs text-amber-950 shadow-2xs rc-animate-in">
             <Megaphone className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <div className="leading-relaxed whitespace-pre-line">{publicInfo.announcement}</div>
           </div>
@@ -1803,7 +2321,7 @@ export default function App() {
           {/* LEFT COLUMN: Pipeline Input & Controls */}
           <form
             onSubmit={handleStartJob}
-            className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden"
+            className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs rc-card-interactive"
           >
             {/* Source Tabs */}
             <div className="p-6">
@@ -2299,10 +2817,10 @@ export default function App() {
               )}
 
               {(submitting || isJobRunning) && (
-                <div className="mb-4 p-3.5 bg-blue-50 border border-blue-200 rounded-lg space-y-2">
+                <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded-xl space-y-2.5 rc-animate-in">
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-blue-900 truncate flex items-center gap-2">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                    <span className="font-semibold text-blue-950 truncate flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
                       <span className="truncate">
                         {activeJob?.stepLabel || 'Memverifikasi lisensi & memulai proses...'}
                       </span>
@@ -2311,19 +2829,23 @@ export default function App() {
                       {activeJob ? `${activeJob.progress}%` : '...'}
                     </span>
                   </div>
-                  <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
+                  <div className="w-full h-2.5 bg-blue-100 rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-blue-600 transition-[width] duration-300"
+                      className="h-full bg-blue-600 rc-progress-animated transition-[width] duration-300"
                       style={{ width: `${Math.max(6, activeJob?.progress || 6)}%` }}
                     />
                   </div>
+                  <p className="text-[11px] text-blue-800 flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>Proses tetap berjalan di latar belakang meski aplikasi diminimize atau layar dikunci.</span>
+                  </p>
                 </div>
               )}
 
               <button
                 type="submit"
                 disabled={submitting || Boolean(isJobRunning)}
-                className="w-full py-3 px-5 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                className="w-full py-3.5 px-5 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-sm font-semibold rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer rc-btn-press focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
               >
                 {submitting || isJobRunning ? (
                   <>
@@ -2353,7 +2875,7 @@ export default function App() {
           {/* RIGHT COLUMN: Studio Monitor & Segments Table */}
           <div className="lg:col-span-7 space-y-6">
             {/* Monitor Viewport */}
-            <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden text-white">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden text-white shadow-sm rc-card-interactive">
               <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-4">
                 <div className="min-w-0">
                   <h2 className="font-display text-sm font-semibold text-slate-100 truncate">
@@ -2399,7 +2921,7 @@ export default function App() {
                           `monitor:${activeSegment.index}`
                         )
                       }
-                      className="px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-100 border border-slate-700 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      className="px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-100 border border-slate-700 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer rc-btn-press"
                     >
                       {downloadProgress ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2416,7 +2938,7 @@ export default function App() {
                       type="button"
                       disabled={Boolean(downloadProgress)}
                       onClick={() => void handleUploadToFbReels(activeSegment, activeSegmentSeo)}
-                      className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer rc-btn-press"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
                       <span>Upload FB Reels</span>
@@ -2427,7 +2949,7 @@ export default function App() {
 
               {/* Incremental live progress bar while multi-part job is still processing */}
               {isJobRunning && activeJob && (
-                <div className="px-5 py-3 bg-blue-950/70 border-b border-blue-900/70 flex flex-wrap items-center justify-between gap-3">
+                <div className="px-5 py-3 bg-blue-950/75 border-b border-blue-900/70 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <Loader2 className="w-4 h-4 text-blue-400 animate-spin shrink-0" />
                     <span className="text-xs font-medium text-blue-100 truncate">
@@ -2435,13 +2957,13 @@ export default function App() {
                     </span>
                   </div>
                   <div className="flex items-center gap-3 shrink-0">
-                    <div className="w-28 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                    <div className="w-32 h-2 bg-slate-800 rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-blue-400 transition-[width] duration-300"
+                        className="h-full bg-blue-500 rc-progress-animated transition-[width] duration-300"
                         style={{ width: `${Math.max(4, activeJob.progress)}%` }}
                       />
                     </div>
-                    <span className="text-xs font-mono tabular-nums text-blue-200">
+                    <span className="text-xs font-mono tabular-nums text-blue-200 font-semibold">
                       {activeJob.progress}%
                     </span>
                   </div>
@@ -2505,17 +3027,17 @@ export default function App() {
                     />
                   )
                 ) : isJobRunning && activeJob ? (
-                  <div className="w-full max-w-md px-6 py-10 text-center">
+                  <div className="w-full max-w-md px-6 py-10 text-center rc-animate-in">
                     <Loader2 className="w-8 h-8 text-blue-400 animate-spin mx-auto mb-4" />
                     <p className="text-sm font-semibold text-white">{activeJob.stepLabel}</p>
-                    <div className="mt-4 w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                    <div className="mt-4 w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-blue-500 transition-[width] duration-300"
+                        className="h-full bg-blue-500 rc-progress-animated transition-[width] duration-300"
                         style={{ width: `${Math.max(4, activeJob.progress)}%` }}
                       />
                     </div>
-                    <p className="mt-2.5 text-xs font-mono tabular-nums text-slate-400">
-                      Progres Pemrosesan: {activeJob.progress}%
+                    <p className="mt-2.5 text-xs font-mono tabular-nums text-slate-300">
+                      Progres Pemrosesan: {activeJob.progress}% · Aman diminimize
                     </p>
                   </div>
                 ) : activeJob?.status === 'error' ? (
@@ -2618,7 +3140,7 @@ export default function App() {
             {/* Segments Table + Auto-SEO Title Engine */}
             <section
               id="segmen"
-              className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+              className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs rc-card-interactive"
             >
               <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
                 <div>
@@ -3023,7 +3545,7 @@ export default function App() {
         {/* Job History Section */}
         <section
           id="riwayat"
-          className="mt-10 bg-white border border-slate-200 rounded-xl overflow-hidden"
+          className="mt-10 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs"
         >
           <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
             <div>

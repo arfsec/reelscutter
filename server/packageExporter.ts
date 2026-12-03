@@ -199,18 +199,35 @@ function buildStandaloneAdminReelsFiles(): {
       name="description"
       content="Panel Admin Sewa Lisensi ReelsCutter (1 User 1 Key) untuk limopancer.com/reels/"
     />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="container topbar-inner">
-        <div>
-          <span class="brand">newfixpanel · Panel Admin ReelsCutter</span>
-          <span class="subbrand">limopancer.com/reels/</span>
+        <div class="brand-lockup">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>
+          </div>
+          <div>
+            <span class="brand">newfixpanel · Panel Admin ReelsCutter</span>
+            <span class="subbrand">limopancer.com/reels/</span>
+          </div>
         </div>
         <div id="topbar-actions" class="topbar-actions hidden">
-          <button id="btn-refresh" type="button" class="btn btn-outline">Segarkan</button>
-          <button id="btn-logout" type="button" class="btn btn-danger-outline">Keluar Admin</button>
+          <button id="btn-refresh" type="button" class="btn btn-outline">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            <span>Segarkan</span>
+          </button>
+          <button id="btn-logout" type="button" class="btn btn-danger-outline">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+            <span>Keluar Admin</span>
+          </button>
         </div>
       </div>
     </header>
@@ -218,14 +235,21 @@ function buildStandaloneAdminReelsFiles(): {
     <main class="container page-main">
       <!-- ADMIN LOGIN (Hanya Sandi Admin, bersih & langsung pakai) -->
       <section id="auth-section" class="auth-wrap">
-        <div class="card auth-card">
-          <p class="eyebrow">Panel Admin · limopancer.com/reels/</p>
-          <h1 id="auth-heading">Masuk Panel Admin Sewa Lisensi</h1>
+        <div class="card auth-card rc-fade-up">
+          <div class="auth-head">
+            <div class="auth-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/></svg>
+            </div>
+            <div>
+              <p class="eyebrow">Panel Admin · limopancer.com/reels/</p>
+              <h1 id="auth-heading">Masuk Panel Admin Sewa Lisensi</h1>
+            </div>
+          </div>
           <p id="auth-desc" class="muted">
-            Masukkan password admin untuk mengelola penyewa, masa aktif kunci, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.
+            Masukkan password admin untuk mengelola penyewa, masa aktif kunci, kuota harian, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.
           </p>
 
-          <form id="auth-form" class="stack-form">
+          <form id="auth-form" class="stack-form" style="margin-top: 16px;">
             <div class="field">
               <label id="passcode-label" for="admin-passcode">Password Admin</label>
               <input
@@ -248,7 +272,7 @@ function buildStandaloneAdminReelsFiles(): {
           <div class="auth-info-box">
             <div class="auth-info-title">File ZIP Hosting &amp; GitHub APK Tersedia Setelah Login Admin:</div>
             <ul class="mono auth-info-list">
-              <li>1. newfixapk-github.zip (Build → newfixapk.apk)</li>
+              <li>1. reelscutapk.zip (Build → newfixapk.apk)</li>
               <li>2. newfixpanel.zip (Upload ke limopancer.com/reels/)</li>
               <li>3. ReelsCutter-Hosting-FullStack.zip (Opsional Node.js)</li>
             </ul>
@@ -257,23 +281,51 @@ function buildStandaloneAdminReelsFiles(): {
       </section>
 
       <!-- DASHBOARD -->
-      <section id="dashboard-section" class="dashboard hidden">
+      <section id="dashboard-section" class="dashboard hidden rc-fade-up">
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-label">Total Kunci</div>
-            <div id="kpi-total" class="kpi-value">0</div>
+            <div class="kpi-head">
+              <div>
+                <div class="kpi-label">Total Kunci</div>
+                <div id="kpi-total" class="kpi-value">0</div>
+              </div>
+              <div class="kpi-icon kpi-icon-slate" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+              </div>
+            </div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Lisensi Aktif</div>
-            <div id="kpi-active" class="kpi-value text-green">0</div>
+            <div class="kpi-head">
+              <div>
+                <div class="kpi-label">Lisensi Aktif</div>
+                <div id="kpi-active" class="kpi-value text-green">0</div>
+              </div>
+              <div class="kpi-icon kpi-icon-green" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+              </div>
+            </div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Perangkat Terikat</div>
-            <div id="kpi-bound" class="kpi-value text-blue">0</div>
+            <div class="kpi-head">
+              <div>
+                <div class="kpi-label">Perangkat Terikat</div>
+                <div id="kpi-bound" class="kpi-value text-blue">0</div>
+              </div>
+              <div class="kpi-icon kpi-icon-blue" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>
+              </div>
+            </div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Video Hari Ini</div>
-            <div id="kpi-jobs" class="kpi-value">0</div>
+            <div class="kpi-head">
+              <div>
+                <div class="kpi-label">Video Hari Ini</div>
+                <div id="kpi-jobs" class="kpi-value">0</div>
+              </div>
+              <div class="kpi-icon kpi-icon-slate" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -281,9 +333,18 @@ function buildStandaloneAdminReelsFiles(): {
         <div id="banner-err" class="alert alert-error hidden"></div>
 
         <div class="tabs">
-          <button type="button" class="tab-btn active" data-tab="licenses">Kelola Lisensi &amp; Batas Waktu</button>
-          <button type="button" class="tab-btn" data-tab="settings">WA, TikTok, Pengumuman &amp; Sandi</button>
-          <button type="button" class="tab-btn" data-tab="packages">Status Koneksi newfixapk</button>
+          <button type="button" class="tab-btn active" data-tab="licenses">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/></svg>
+            <span>Kelola Lisensi, Kuota &amp; Waktu</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="settings">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>WA, TikTok, Pengumuman &amp; Sandi</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="packages">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>
+            <span>Status Koneksi newfixapk</span>
+          </button>
         </div>
 
         <!-- TAB: LICENSES -->
@@ -454,16 +515,54 @@ function buildStandaloneAdminReelsFiles(): {
 
     <!-- INLINE MODAL: ATUR BATAS WAKTU KEY -->
     <div id="days-modal" class="modal-backdrop hidden">
-      <div class="card modal-card stack-form">
+      <div class="card modal-card stack-form rc-modal-in">
         <h2>Atur Batas Waktu Key</h2>
         <p id="days-modal-label" class="muted"></p>
         <div class="field">
           <label for="days-modal-input">Masa Aktif Baru (Hari, dihitung mulai sekarang)</label>
           <input id="days-modal-input" type="number" min="1" max="3650" value="30" />
+          <div class="preset-row">
+            <button type="button" class="preset-btn days-preset" data-days="7">7 Hari</button>
+            <button type="button" class="preset-btn days-preset" data-days="30">30 Hari</button>
+            <button type="button" class="preset-btn days-preset" data-days="90">90 Hari</button>
+            <button type="button" class="preset-btn days-preset" data-days="365">365 Hari</button>
+          </div>
         </div>
         <div class="modal-actions">
           <button id="days-modal-cancel" type="button" class="btn btn-outline">Batal</button>
           <button id="days-modal-save" type="button" class="btn btn-primary">Simpan Batas Waktu</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- INLINE MODAL: ATUR KUOTA HARIAN KEY -->
+    <div id="quota-modal" class="modal-backdrop hidden">
+      <div class="card modal-card stack-form rc-modal-in">
+        <h2>Atur Kuota Harian Key</h2>
+        <p id="quota-modal-label" class="muted"></p>
+        <div class="modal-usage-row">
+          <span class="muted">Terpakai Hari Ini</span>
+          <strong id="quota-modal-usage" class="mono">0 / 20</strong>
+        </div>
+        <div class="field">
+          <label for="quota-modal-input">Limit Video per Hari (0 = Unlimited)</label>
+          <input id="quota-modal-input" type="number" min="0" max="1000" value="20" />
+          <div class="preset-row">
+            <button type="button" class="preset-btn quota-preset" data-limit="0">Unlimited (0)</button>
+            <button type="button" class="preset-btn quota-preset" data-limit="5">5/hr</button>
+            <button type="button" class="preset-btn quota-preset" data-limit="15">15/hr</button>
+            <button type="button" class="preset-btn quota-preset" data-limit="30">30/hr</button>
+            <button type="button" class="preset-btn quota-preset" data-limit="50">50/hr</button>
+            <button type="button" class="preset-btn quota-preset" data-limit="100">100/hr</button>
+          </div>
+        </div>
+        <label class="check-box-row">
+          <input id="quota-modal-reset" type="checkbox" />
+          <span>Reset pemakaian hari ini menjadi 0</span>
+        </label>
+        <div class="modal-actions">
+          <button id="quota-modal-cancel" type="button" class="btn btn-outline">Batal</button>
+          <button id="quota-modal-save" type="button" class="btn btn-indigo">Simpan Kuota</button>
         </div>
       </div>
     </div>
@@ -482,8 +581,40 @@ function buildStandaloneAdminReelsFiles(): {
   --border: #e2e8f0;
   --blue: #2563eb;
   --blue-dark: #1d4ed8;
+  --indigo: #4f46e5;
+  --indigo-dark: #4338ca;
   --green: #059669;
   --red: #dc2626;
+}
+
+@keyframes rcFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes rcModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.rc-fade-up {
+  animation: rcFadeUp 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rc-modal-in {
+  animation: rcModalIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 * {
@@ -493,11 +624,12 @@ function buildStandaloneAdminReelsFiles(): {
 }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--ink);
   line-height: 1.5;
   font-size: 14px;
+  -webkit-font-smoothing: antialiased;
 }
 
 .hidden {
@@ -511,7 +643,8 @@ body {
 }
 
 .topbar {
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
   position: sticky;
   top: 0;
@@ -526,7 +659,26 @@ body {
   gap: 16px;
 }
 
+.brand-lockup {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--ink);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .brand {
+  font-family: "Plus Jakarta Sans", "DM Sans", sans-serif;
   font-size: 16px;
   font-weight: 800;
   letter-spacing: -0.02em;
@@ -553,25 +705,49 @@ body {
   margin: 40px auto;
 }
 
+.auth-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.auth-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--ink);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 24px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .eyebrow {
   font-size: 12px;
   font-weight: 700;
   color: var(--blue);
-  margin-bottom: 6px;
+  margin-bottom: 2px;
+}
+
+h1, h2 {
+  font-family: "Plus Jakarta Sans", "DM Sans", sans-serif;
 }
 
 h1 {
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 800;
-  margin-bottom: 6px;
+  line-height: 1.25;
 }
 
 h2 {
@@ -610,12 +786,15 @@ h2 {
   font-family: inherit;
   background: #ffffff;
   color: var(--ink);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .field input:focus,
 .field select:focus,
-.field textarea:focus {
-  outline: 2px solid rgba(37, 99, 235, 0.2);
+.field textarea:focus,
+.table-toolbar input:focus {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
   border-color: var(--blue);
 }
 
@@ -633,7 +812,7 @@ h2 {
 
 .grid-main {
   display: grid;
-  grid-template-columns: 340px minmax(0, 1fr);
+  grid-template-columns: 350px minmax(0, 1fr);
   gap: 24px;
   align-items: start;
 }
@@ -646,6 +825,7 @@ h2 {
   border-radius: 14px;
   margin-bottom: 24px;
   overflow: hidden;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 .kpi-card {
@@ -657,12 +837,46 @@ h2 {
   border-right: none;
 }
 
+.kpi-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.kpi-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.kpi-icon-slate {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.kpi-icon-green {
+  background: #ecfdf5;
+  color: var(--green);
+}
+
+.kpi-icon-blue {
+  background: #eff6ff;
+  color: var(--blue);
+}
+
 .kpi-label {
   font-size: 12px;
+  font-weight: 500;
   color: var(--muted);
 }
 
 .kpi-value {
+  font-family: "Plus Jakarta Sans", "DM Sans", sans-serif;
   font-size: 24px;
   font-weight: 800;
   margin-top: 4px;
@@ -696,23 +910,36 @@ h2 {
   color: var(--muted);
   border-radius: 7px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tab-btn.active {
   background: #ffffff;
   color: var(--ink);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   padding: 9px 14px;
   border-radius: 8px;
   font-size: 12px;
   font-weight: 600;
   border: 1px solid transparent;
   cursor: pointer;
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn:active,
+.mini-btn:active,
+.preset-btn:active {
+  transform: scale(0.97);
 }
 
 .btn.full {
@@ -726,6 +953,15 @@ h2 {
 
 .btn-primary:hover {
   background: var(--blue-dark);
+}
+
+.btn-indigo {
+  background: var(--indigo);
+  color: #ffffff;
+}
+
+.btn-indigo:hover {
+  background: var(--indigo-dark);
 }
 
 .btn-dark {
@@ -743,10 +979,18 @@ h2 {
   color: var(--ink);
 }
 
+.btn-outline:hover {
+  background: #f8fafc;
+}
+
 .btn-danger-outline {
   background: #ffffff;
   border-color: #fecaca;
   color: var(--red);
+}
+
+.btn-danger-outline:hover {
+  background: #fef2f2;
 }
 
 .alert {
@@ -754,6 +998,7 @@ h2 {
   border-radius: 10px;
   font-size: 12px;
   margin-bottom: 16px;
+  animation: rcFadeUp 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .alert-error {
@@ -804,11 +1049,13 @@ h2 {
   border-radius: 6px;
   color: var(--muted);
   cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .pill.active {
   background: #ffffff;
   color: var(--ink);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 
 .table-wrap {
@@ -827,6 +1074,7 @@ th {
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);
+  font-weight: 600;
 }
 
 td {
@@ -835,24 +1083,39 @@ td {
   vertical-align: middle;
 }
 
+tbody tr {
+  transition: background-color 0.12s ease;
+}
+
+tbody tr:hover {
+  background: #f8fafc;
+}
+
 .right {
   text-align: right;
   white-space: nowrap;
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .mini-btn {
   padding: 4px 8px;
   font-size: 11px;
+  font-weight: 500;
   border-radius: 6px;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   cursor: pointer;
   margin-left: 4px;
   margin-bottom: 3px;
+  transition: transform 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.mini-btn:hover {
+  background: #f1f5f9;
 }
 
 .mini-btn.blue {
@@ -861,10 +1124,28 @@ td {
   color: #1d4ed8;
 }
 
+.mini-btn.blue:hover {
+  background: #dbeafe;
+}
+
+.mini-btn.indigo {
+  border-color: #c7d2fe;
+  background: #eef2ff;
+  color: #4338ca;
+}
+
+.mini-btn.indigo:hover {
+  background: #e0e7ff;
+}
+
 .mini-btn.red {
   border-color: #fecaca;
   background: #fef2f2;
   color: #b91c1c;
+}
+
+.mini-btn.red:hover {
+  background: #fee2e2;
 }
 
 .form-head-row {
@@ -872,6 +1153,13 @@ td {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 .preset-btn {
@@ -883,10 +1171,41 @@ td {
   background: #eff6ff;
   color: #1d4ed8;
   cursor: pointer;
+  transition: background-color 0.14s ease, transform 0.14s ease;
 }
 
 .preset-btn:hover {
   background: #dbeafe;
+}
+
+.modal-usage-row {
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.check-box-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #1e1b4b;
+  cursor: pointer;
+}
+
+.check-box-row input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--indigo);
 }
 
 .field-hint {
@@ -954,7 +1273,7 @@ td {
 }
 
 .code-box {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   padding: 12px;
   background: #f8fafc;
   border: 1px solid var(--border);
@@ -975,6 +1294,7 @@ td {
   position: fixed;
   inset: 0;
   background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -985,6 +1305,7 @@ td {
 .modal-card {
   width: 100%;
   max-width: 400px;
+  box-shadow: 0 20px 35px -10px rgba(15, 23, 42, 0.25);
 }
 
 .modal-actions {
@@ -998,6 +1319,32 @@ td {
     grid-template-columns: 1fr;
   }
 }
+
+@media (max-width: 720px) {
+  .kpi-card {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .kpi-card:last-child {
+    border-bottom: none;
+  }
+  .subbrand {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rc-fade-up,
+  .rc-modal-in,
+  .alert {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}
 `;
 
   const js = `(function () {
@@ -1007,7 +1354,8 @@ td {
     licenses: [],
     statusFilter: 'all',
     searchQuery: '',
-    editingLicenseId: ''
+    editingLicenseId: '',
+    editingQuotaId: ''
   };
 
   function el(id) {
@@ -1201,6 +1549,9 @@ td {
       tdAct.appendChild(makeBtn('Atur Hari', 'blue', function () {
         openDaysModal(lic);
       }));
+      tdAct.appendChild(makeBtn('Atur Kuota', 'indigo', function () {
+        openQuotaModal(lic);
+      }));
       if (lic.boundDeviceId) {
         tdAct.appendChild(makeBtn('Reset HP', 'blue', function () {
           licenseAction(lic.id, 'reset-device');
@@ -1243,18 +1594,71 @@ td {
     var days = Math.max(1, Math.min(3650, Number(el('days-modal-input').value) || 30));
     var id = state.editingLicenseId;
     closeDaysModal();
-    await licenseAction(id, 'set-days', days);
+    await licenseAction(id, 'set-days', { extraDays: days });
   });
 
-  async function licenseAction(id, type, extraDays) {
+  document.querySelectorAll('.days-preset').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var d = btn.getAttribute('data-days');
+      if (d) el('days-modal-input').value = d;
+    });
+  });
+
+  function openQuotaModal(lic) {
+    state.editingQuotaId = lic.id;
+    el('quota-modal-label').textContent = 'Kunci: ' + lic.key + ' (' + lic.customerName + ')';
+    el('quota-modal-usage').textContent = String(lic.usageCountToday || 0) + ' / ' + (lic.dailyLimit === 0 ? '∞ Unlimited' : lic.dailyLimit);
+    el('quota-modal-input').value = String(typeof lic.dailyLimit === 'number' ? lic.dailyLimit : 20);
+    el('quota-modal-reset').checked = false;
+    el('quota-modal').classList.remove('hidden');
+  }
+
+  function closeQuotaModal() {
+    state.editingQuotaId = '';
+    el('quota-modal').classList.add('hidden');
+  }
+
+  el('quota-modal-cancel').addEventListener('click', closeQuotaModal);
+  el('quota-modal-save').addEventListener('click', async function () {
+    if (!state.editingQuotaId) return;
+    var raw = Number(el('quota-modal-input').value);
+    var limit = Math.max(0, Math.min(1000, Number.isFinite(raw) ? Math.round(raw) : 20));
+    var resetQuota = Boolean(el('quota-modal-reset').checked);
+    var id = state.editingQuotaId;
+    closeQuotaModal();
+    await licenseAction(id, 'edit', { dailyLimit: limit, resetQuota: resetQuota });
+  });
+
+  document.querySelectorAll('.quota-preset').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var lim = btn.getAttribute('data-limit');
+      if (lim !== null) el('quota-modal-input').value = lim;
+    });
+  });
+
+  async function licenseAction(id, type, opts) {
+    var payload = { id: id, type: type };
+    if (typeof opts === 'number') {
+      payload.extraDays = opts;
+    } else if (opts && typeof opts === 'object') {
+      if (typeof opts.extraDays === 'number') payload.extraDays = opts.extraDays;
+      if (typeof opts.dailyLimit === 'number') payload.dailyLimit = opts.dailyLimit;
+      if (typeof opts.resetQuota === 'boolean') payload.resetQuota = opts.resetQuota;
+    }
     var resp = await apiFetch('/api/admin/licenses/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: id, type: type, extraDays: extraDays })
+      body: JSON.stringify(payload)
     });
     var data = await safeJson(resp);
     if (resp.ok) {
-      showBanner('Status & batas waktu lisensi berhasil diperbarui.');
+      if (type === 'edit') {
+        showBanner('Kuota harian lisensi diperbarui (' + (payload.dailyLimit === 0 ? 'Unlimited' : payload.dailyLimit + ' video/hari') + (payload.resetQuota ? ', pemakaian hari ini direset' : '') + ').');
+      } else if (type === 'reset-quota') {
+        showBanner('Pemakaian kuota harian berhasil direset ke 0.');
+      } else {
+        showBanner('Status & batas waktu lisensi berhasil diperbarui.');
+      }
       await loadOverview();
     } else {
       showBanner(data.error || 'Gagal memperbarui lisensi.', true);
@@ -1725,7 +2129,7 @@ function getJsonBody(): array {
   return is_array($decoded) ? $decoded : [];
 }
 
-function applyLicenseMutation(array &$lic, string $type, int $daysInput): void {
+function applyLicenseMutation(array &$lic, string $type, int $daysInput, array $body = []): void {
   if ($type === 'extend') {
     $extra = max(1, min(3650, $daysInput > 0 ? $daysInput : 30));
     $baseTs = time();
@@ -1749,6 +2153,34 @@ function applyLicenseMutation(array &$lic, string $type, int $daysInput): void {
     if (($lic['status'] ?? '') === 'expired') {
       $lic['status'] = 'active';
     }
+  } elseif ($type === 'edit') {
+    if (array_key_exists('dailyLimit', $body)) {
+      $lic['dailyLimit'] = max(0, min(1000, (int)$body['dailyLimit']));
+    }
+    if (array_key_exists('durationDays', $body)) {
+      $exactDays = max(1, min(3650, (int)$body['durationDays']));
+      $lic['durationDays'] = $exactDays;
+      if (!empty($lic['activatedAt'])) {
+        $lic['expiresAt'] = gmdate('c', time() + ($exactDays * 86400));
+      }
+      if (($lic['status'] ?? '') === 'expired') {
+        $lic['status'] = 'active';
+      }
+    }
+    if (!empty($body['resetQuota'])) {
+      $lic['usageCountToday'] = 0;
+      $lic['usageDate'] = gmdate('Y-m-d');
+    }
+    if (isset($body['customerName']) && trim((string)$body['customerName']) !== '') {
+      $lic['customerName'] = substr(trim((string)$body['customerName']), 0, 80);
+    }
+    if (array_key_exists('notes', $body)) {
+      $trimmedNotes = substr(trim((string)$body['notes']), 0, 200);
+      $lic['notes'] = $trimmedNotes !== '' ? $trimmedNotes : null;
+    }
+  } elseif ($type === 'reset-quota') {
+    $lic['usageCountToday'] = 0;
+    $lic['usageDate'] = gmdate('Y-m-d');
   } elseif ($type === 'reset-device') {
     unset($lic['boundDeviceId'], $lic['boundDeviceLabel']);
   } elseif ($type === 'suspend') {
@@ -2108,7 +2540,7 @@ if ($method === 'POST' && $route === '/api/admin/licenses/action') {
   }
   $lic = &$store['licenses'][$foundIdx];
   refreshLicenseFields($lic);
-  applyLicenseMutation($lic, $type, $daysInput);
+  applyLicenseMutation($lic, $type, $daysInput, $body);
   unset($lic);
 
   saveStore($storePath, $store);
@@ -2149,7 +2581,7 @@ if ($method === 'PATCH' && strpos($route, '/api/admin/licenses/') === 0) {
   }
   $lic = &$store['licenses'][$foundIdx];
   refreshLicenseFields($lic);
-  applyLicenseMutation($lic, $type, $daysInput);
+  applyLicenseMutation($lic, $type, $daysInput, $body);
   unset($lic);
 
   saveStore($storePath, $store);
@@ -2715,7 +3147,7 @@ export async function streamExportZipPackage(
 
   const filenameMap: Record<ExportPackageTarget, string> = {
     hosting: 'ReelsCutter-Hosting-FullStack.zip',
-    'github-apk': 'newfixapk-github.zip',
+    'github-apk': 'reelscutapk.zip',
     portal: 'newfixpanel.zip',
   };
 
@@ -2835,14 +3267,14 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
 
       const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI NEWFIXAPK.APK
 ==============================================================
-Paket newfixapk-github.zip sudah dilengkapi source code terbaru, Tailwind CSS,
+Paket reelscutapk.zip sudah dilengkapi source code terbaru, Tailwind CSS,
 konfigurasi Capacitor lokal (tanpa server.url agar tidak 404 Page Not Found),
 dan koneksi langsung ke Panel Admin Lisensi:
   ${licensePanelUrl}
 ${videoServerUrl ? `Server Video Node.js Tambahan: ${videoServerUrl}\n` : ''}
 LANGKAH MENJADI NEWFIXAPK.APK:
 1. Buat repository baru di GitHub.com (atau timpa/update repository lama Anda).
-2. Ekstrak newfixapk-github.zip, lalu upload semua isinya ke repository GitHub.
+2. Ekstrak reelscutapk.zip, lalu upload semua isinya ke repository GitHub.
    CATATAN PENTING JIKA FOLDER ".github" TIDAK BISA DI-UPLOAD LEWAT WEB GITHUB:
    - Upload semua file/folder lain selain ".github" terlebih dahulu, lalu Commit.
    - Di halaman repository GitHub klik "Add file" -> "Create new file".

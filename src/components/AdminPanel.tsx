@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Check,
   Copy,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Trash2,
@@ -105,6 +107,10 @@ jobs:
                   "android.permission.WRITE_EXTERNAL_STORAGE",
                   "android.permission.READ_MEDIA_VIDEO",
                   "android.permission.WAKE_LOCK",
+                  "android.permission.ACCESS_WIFI_STATE",
+                  "android.permission.FOREGROUND_SERVICE",
+                  "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+                  "android.permission.POST_NOTIFICATIONS",
               ]
               for p in perms:
                   if p not in xml:
@@ -112,6 +118,16 @@ jobs:
                       xml = xml.replace("<application", f'<uses-permission android:name="{p}"{extra} />\\n    <application', 1)
               if "usesCleartextTraffic" not in xml:
                   xml = xml.replace("<application", '<application android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true"', 1)
+              if "ReelsCutterForegroundService" not in xml:
+                  service_xml = (
+                      '        <service\\n'
+                      '            android:name=".ReelsCutterForegroundService"\\n'
+                      '            android:exported="false"\\n'
+                      '            android:stopWithTask="false"\\n'
+                      '            android:foregroundServiceType="dataSync" />\\n'
+                      '    </application>'
+                  )
+                  xml = xml.replace("    </application>", service_xml, 1)
               if "<queries>" not in xml:
                   queries_xml = (
                       '    <queries>\\n'
@@ -145,6 +161,215 @@ jobs:
 
           java_dir = "android/app/src/main/java/com/limopancer/reelscutter"
           os.makedirs(java_dir, exist_ok=True)
+
+          fg_service_java = textwrap.dedent("""\\
+              package com.limopancer.reelscutter;
+
+              import android.app.Notification;
+              import android.app.NotificationChannel;
+              import android.app.NotificationManager;
+              import android.app.PendingIntent;
+              import android.app.Service;
+              import android.content.Context;
+              import android.content.Intent;
+              import android.content.pm.ServiceInfo;
+              import android.net.wifi.WifiManager;
+              import android.os.Build;
+              import android.os.IBinder;
+              import android.os.PowerManager;
+              import androidx.core.app.NotificationCompat;
+
+              public class ReelsCutterForegroundService extends Service {
+                  public static final String CHANNEL_ID = "reelscutter_bg_channel";
+                  public static final int NOTIFICATION_ID = 4091;
+                  public static final String ACTION_START_OR_UPDATE = "com.limopancer.reelscutter.BG_UPDATE";
+                  public static final String ACTION_STOP = "com.limopancer.reelscutter.BG_STOP";
+                  public static final String EXTRA_TITLE = "title";
+                  public static final String EXTRA_TEXT = "text";
+                  public static final String EXTRA_PROGRESS = "progress";
+
+                  private PowerManager.WakeLock wakeLock;
+                  private WifiManager.WifiLock wifiLock;
+                  private boolean foregroundStarted = false;
+
+                  public static void startOrUpdate(Context context, String title, String text, int progress) {
+                      try {
+                          Intent intent = new Intent(context, ReelsCutterForegroundService.class);
+                          intent.setAction(ACTION_START_OR_UPDATE);
+                          intent.putExtra(EXTRA_TITLE, title != null ? title : "ReelsCutter Aktif");
+                          intent.putExtra(EXTRA_TEXT, text != null ? text : "Memproses video di latar belakang...");
+                          intent.putExtra(EXTRA_PROGRESS, progress);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              context.startForegroundService(intent);
+                          } else {
+                              context.startService(intent);
+                          }
+                      } catch (Exception ignored) {
+                          // Safe fallback on OEM restrictions
+                      }
+                  }
+
+                  public static void stopService(Context context) {
+                      try {
+                          Intent intent = new Intent(context, ReelsCutterForegroundService.class);
+                          intent.setAction(ACTION_STOP);
+                          context.startService(intent);
+                      } catch (Exception ignored) {
+                          try {
+                              context.stopService(new Intent(context, ReelsCutterForegroundService.class));
+                          } catch (Exception ignored2) {}
+                      }
+                  }
+
+                  private void ensureChannel() {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                              NotificationChannel ch = new NotificationChannel(
+                                  CHANNEL_ID,
+                                  "Proses Video Latar Belakang",
+                                  NotificationManager.IMPORTANCE_LOW
+                              );
+                              ch.setDescription("Menjaga unduhan & pemotongan video tetap berjalan saat aplikasi diminimize");
+                              ch.setShowBadge(false);
+                              nm.createNotificationChannel(ch);
+                          }
+                      }
+                  }
+
+                  private void acquireLocks() {
+                      try {
+                          if (wakeLock == null) {
+                              PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                              if (pm != null) {
+                                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ReelsCutter:BgWakeLock");
+                                  wakeLock.setReferenceCounted(false);
+                              }
+                          }
+                          if (wakeLock != null && !wakeLock.isHeld()) {
+                              wakeLock.acquire(4 * 60 * 60 * 1000L);
+                          }
+                      } catch (Exception ignored) {}
+
+                      try {
+                          if (wifiLock == null) {
+                              WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                              if (wm != null) {
+                                  int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                      ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                      : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                                  wifiLock = wm.createWifiLock(mode, "ReelsCutter:BgWifiLock");
+                                  wifiLock.setReferenceCounted(false);
+                              }
+                          }
+                          if (wifiLock != null && !wifiLock.isHeld()) {
+                              wifiLock.acquire();
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void releaseLocks() {
+                      try {
+                          if (wakeLock != null && wakeLock.isHeld()) {
+                              wakeLock.release();
+                          }
+                      } catch (Exception ignored) {}
+                      try {
+                          if (wifiLock != null && wifiLock.isHeld()) {
+                              wifiLock.release();
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private Notification buildNotification(String title, String text, int progress) {
+                      Intent openIntent = new Intent(this, MainActivity.class);
+                      openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          flags |= PendingIntent.FLAG_IMMUTABLE;
+                      }
+                      PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, flags);
+                      int smallIcon = getApplicationInfo().icon != 0
+                          ? getApplicationInfo().icon
+                          : android.R.drawable.stat_sys_download;
+
+                      NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
+                          .setContentTitle(title)
+                          .setContentText(text)
+                          .setSmallIcon(smallIcon)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setPriority(NotificationCompat.PRIORITY_LOW)
+                          .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                          .setContentIntent(pi);
+
+                      if (progress >= 0 && progress <= 100) {
+                          builder.setProgress(100, progress, progress == 0);
+                      } else {
+                          builder.setProgress(100, 0, true);
+                      }
+                      return builder.build();
+                  }
+
+                  @Override
+                  public int onStartCommand(Intent intent, int flags, int startId) {
+                      String action = intent != null ? intent.getAction() : ACTION_START_OR_UPDATE;
+                      if (ACTION_STOP.equals(action)) {
+                          releaseLocks();
+                          foregroundStarted = false;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                              stopForeground(STOP_FOREGROUND_REMOVE);
+                          } else {
+                              stopForeground(true);
+                          }
+                          stopSelf();
+                          return START_NOT_STICKY;
+                      }
+
+                      ensureChannel();
+                      acquireLocks();
+
+                      String title = intent != null && intent.getStringExtra(EXTRA_TITLE) != null
+                          ? intent.getStringExtra(EXTRA_TITLE)
+                          : "ReelsCutter Berjalan di Latar Belakang";
+                      String text = intent != null && intent.getStringExtra(EXTRA_TEXT) != null
+                          ? intent.getStringExtra(EXTRA_TEXT)
+                          : "Memproses video... aman diminimize";
+                      int progress = intent != null ? intent.getIntExtra(EXTRA_PROGRESS, 0) : 0;
+                      Notification notif = buildNotification(title, text, progress);
+
+                      if (!foregroundStarted) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          } else {
+                              startForeground(NOTIFICATION_ID, notif);
+                          }
+                          foregroundStarted = true;
+                      } else {
+                          NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                          if (nm != null) {
+                              nm.notify(NOTIFICATION_ID, notif);
+                          }
+                      }
+                      return START_STICKY;
+                  }
+
+                  @Override
+                  public void onDestroy() {
+                      releaseLocks();
+                      foregroundStarted = false;
+                      super.onDestroy();
+                  }
+
+                  @Override
+                  public IBinder onBind(Intent intent) {
+                      return null;
+                  }
+              }
+          """)
+          with open(os.path.join(java_dir, "ReelsCutterForegroundService.java"), "w", encoding="utf-8") as f:
+              f.write(fg_service_java)
+
           media_save_java = textwrap.dedent("""\\
               package com.limopancer.reelscutter;
 
@@ -179,6 +404,8 @@ jobs:
               import java.io.FileOutputStream;
               import java.io.InputStream;
               import java.io.OutputStream;
+              import java.net.HttpURLConnection;
+              import java.net.URL;
               import java.nio.ByteBuffer;
               import java.util.ArrayList;
               import java.util.List;
@@ -186,11 +413,38 @@ jobs:
               import java.util.concurrent.ConcurrentHashMap;
               import java.util.concurrent.ExecutorService;
               import java.util.concurrent.Executors;
+              import java.util.concurrent.atomic.AtomicInteger;
 
               @CapacitorPlugin(name = "MediaSave")
               public class MediaSavePlugin extends Plugin {
                   private static final ExecutorService CUT_EXECUTOR = Executors.newCachedThreadPool();
                   private static final ConcurrentHashMap<String, CutJobState> CUT_JOBS = new ConcurrentHashMap<>();
+                  private static final ConcurrentHashMap<String, DownloadJobState> DOWNLOAD_JOBS = new ConcurrentHashMap<>();
+                  private static final AtomicInteger ACTIVE_BG_TASKS = new AtomicInteger(0);
+                  private static volatile long lastNotifUpdateMs = 0L;
+
+                  private void acquireBgForeground(String title, String text, int pct) {
+                      ACTIVE_BG_TASKS.incrementAndGet();
+                      lastNotifUpdateMs = System.currentTimeMillis();
+                      ReelsCutterForegroundService.startOrUpdate(getContext(), title, text, pct);
+                  }
+
+                  private void updateBgForeground(String title, String text, int pct) {
+                      long now = System.currentTimeMillis();
+                      if (now - lastNotifUpdateMs < 900L && pct < 100) {
+                          return;
+                      }
+                      lastNotifUpdateMs = now;
+                      ReelsCutterForegroundService.startOrUpdate(getContext(), title, text, pct);
+                  }
+
+                  private void releaseBgForeground() {
+                      int rem = ACTIVE_BG_TASKS.decrementAndGet();
+                      if (rem <= 0) {
+                          ACTIVE_BG_TASKS.set(0);
+                          ReelsCutterForegroundService.stopService(getContext());
+                      }
+                  }
 
                   private static class CutSegmentMeta {
                       int index;
@@ -203,6 +457,9 @@ jobs:
                   }
 
                   private static class CutJobState {
+                      String jobId;
+                      String title;
+                      String createdAt;
                       volatile String status = "processing";
                       volatile int progress = 0;
                       volatile String stepLabel = "Memulai pemotongan video...";
@@ -212,6 +469,19 @@ jobs:
                       volatile int estimatedSegments = 1;
                       volatile String error = null;
                       final List<CutSegmentMeta> segments = new ArrayList<>();
+                  }
+
+                  private static class DownloadJobState {
+                      String jobId;
+                      String title;
+                      String createdAt;
+                      volatile String status = "downloading";
+                      volatile int progress = 0;
+                      volatile long loadedBytes = 0;
+                      volatile long totalBytes = 0;
+                      volatile String stepLabel = "Mengunduh video Facebook...";
+                      volatile String fileUri = null;
+                      volatile String error = null;
                   }
 
                   private void setRetrieverDataSource(MediaMetadataRetriever mmr, String uriStr) throws Exception {
@@ -263,42 +533,386 @@ jobs:
                       target.delete();
                   }
 
-                  private long drainAudioUntil(
+                  @PluginMethod
+                  public void startBackgroundKeepAlive(PluginCall call) {
+                      String title = call.getString("title", "ReelsCutter Memproses Video");
+                      String text = call.getString("text", "Tetap berjalan saat aplikasi diminimize...");
+                      int pct = call.getInt("progress", 0);
+                      acquireBgForeground(title, text, pct);
+                      JSObject ret = new JSObject();
+                      ret.put("active", true);
+                      call.resolve(ret);
+                  }
+
+                  @PluginMethod
+                  public void updateBackgroundKeepAlive(PluginCall call) {
+                      String title = call.getString("title", "ReelsCutter Memproses Video");
+                      String text = call.getString("text", "Tetap berjalan saat aplikasi diminimize...");
+                      int pct = call.getInt("progress", 0);
+                      updateBgForeground(title, text, pct);
+                      JSObject ret = new JSObject();
+                      ret.put("updated", true);
+                      call.resolve(ret);
+                  }
+
+                  @PluginMethod
+                  public void stopBackgroundKeepAlive(PluginCall call) {
+                      releaseBgForeground();
+                      JSObject ret = new JSObject();
+                      ret.put("stopped", true);
+                      call.resolve(ret);
+                  }
+
+                  @PluginMethod
+                  public void startFbDownloadJob(PluginCall call) {
+                      String jobId = call.getString("jobId");
+                      String proxyUrl = call.getString("proxyUrl", "");
+                      String directUrl = call.getString("directUrl", "");
+                      String token = call.getString("token", "");
+                      String title = call.getString("title", "Video Facebook Reels");
+                      String createdAt = call.getString("createdAt", "");
+
+                      if (jobId == null || jobId.isEmpty() || ((proxyUrl == null || proxyUrl.isEmpty()) && (directUrl == null || directUrl.isEmpty()))) {
+                          call.reject("Parameter jobId dan url wajib diisi.");
+                          return;
+                      }
+
+                      DownloadJobState state = new DownloadJobState();
+                      state.jobId = jobId;
+                      state.title = title;
+                      state.createdAt = createdAt;
+                      state.status = "downloading";
+                      state.stepLabel = "Menyambung unduhan latar belakang...";
+                      DOWNLOAD_JOBS.put(jobId, state);
+
+                      JSObject startedRet = new JSObject();
+                      startedRet.put("started", true);
+                      startedRet.put("jobId", jobId);
+                      call.resolve(startedRet);
+
+                      CUT_EXECUTOR.execute(() -> {
+                          acquireBgForeground("Mengunduh Video Facebook", state.stepLabel, 0);
+                          File dlDir = new File(getContext().getCacheDir(), "ReelsCutterDownloads");
+                          dlDir.mkdirs();
+                          File outFile = new File(dlDir, jobId + ".mp4");
+                          if (outFile.exists()) {
+                              outFile.delete();
+                          }
+
+                          boolean useDirect = (proxyUrl == null || proxyUrl.isEmpty());
+                          long downloaded = 0L;
+                          long totalBytes = 0L;
+                          int retries = 0;
+                          final int MAX_RETRIES = 12;
+                          byte[] buf = new byte[65536];
+
+                          try {
+                              while (true) {
+                                  String targetUrl = (useDirect && directUrl != null && !directUrl.isEmpty()) ? directUrl : proxyUrl;
+                                  HttpURLConnection conn = null;
+                                  try {
+                                      URL u = new URL(targetUrl);
+                                      conn = (HttpURLConnection) u.openConnection();
+                                      conn.setInstanceFollowRedirects(true);
+                                      conn.setConnectTimeout(20000);
+                                      conn.setReadTimeout(30000);
+                                      conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36");
+                                      if (!useDirect && token != null && !token.isEmpty()) {
+                                          conn.setRequestProperty("Authorization", "Bearer " + token);
+                                          conn.setRequestProperty("X-License-Token", token);
+                                      }
+                                      if (downloaded > 0L) {
+                                          conn.setRequestProperty("Range", "bytes=" + downloaded + "-");
+                                      }
+
+                                      int code = conn.getResponseCode();
+                                      String ct = conn.getContentType() != null ? conn.getContentType().toLowerCase(Locale.ROOT) : "";
+
+                                      if (!useDirect && (code >= 400 || ct.contains("application/json") || ct.contains("text/html")) && directUrl != null && !directUrl.isEmpty()) {
+                                          useDirect = true;
+                                          conn.disconnect();
+                                          continue;
+                                      }
+
+                                      if (code == 416 && totalBytes > 0L && downloaded >= totalBytes) {
+                                          conn.disconnect();
+                                          break;
+                                      }
+
+                                      if (code < 200 || code >= 300) {
+                                          throw new Exception("Gagal mengunduh video Facebook (HTTP " + code + ").");
+                                      }
+                                      if (ct.contains("text/html") || ct.contains("application/json")) {
+                                          throw new Exception("Server tidak mengembalikan stream video MP4 yang valid.");
+                                      }
+
+                                      boolean isPartial = (code == 206);
+                                      if (isPartial) {
+                                          String cr = conn.getHeaderField("Content-Range");
+                                          if (cr != null) {
+                                              int slash = cr.lastIndexOf('/');
+                                              if (slash >= 0) {
+                                                  long parsedTotal = parseLongSafe(cr.substring(slash + 1).trim(), 0L);
+                                                  if (parsedTotal > 0L) totalBytes = parsedTotal;
+                                              }
+                                          }
+                                      } else {
+                                          long cl = conn.getContentLengthLong();
+                                          if (cl > 0L && downloaded == 0L) {
+                                              totalBytes = cl;
+                                          }
+                                      }
+
+                                      long skipRemaining = (!isPartial && downloaded > 0L) ? downloaded : 0L;
+                                      boolean append = (downloaded > 0L);
+                                      try (InputStream in = conn.getInputStream();
+                                           FileOutputStream fos = new FileOutputStream(outFile, append)) {
+                                          int n;
+                                          while ((n = in.read(buf)) != -1) {
+                                              if (skipRemaining > 0L) {
+                                                  if (n <= skipRemaining) {
+                                                      skipRemaining -= n;
+                                                      continue;
+                                                  } else {
+                                                      int startOff = (int) skipRemaining;
+                                                      int writeLen = n - startOff;
+                                                      skipRemaining = 0L;
+                                                      fos.write(buf, startOff, writeLen);
+                                                      downloaded += writeLen;
+                                                  }
+                                              } else {
+                                                  fos.write(buf, 0, n);
+                                                  downloaded += n;
+                                              }
+                                              retries = 0;
+                                              state.loadedBytes = downloaded;
+                                              state.totalBytes = totalBytes;
+                                              double mb = downloaded / (1024.0 * 1024.0);
+                                              if (totalBytes > 0L) {
+                                                  int pct = (int) Math.min(99L, Math.max(1L, (downloaded * 100L) / totalBytes));
+                                                  state.progress = pct;
+                                                  state.stepLabel = String.format(Locale.US, "Mengunduh video FB (%d%% · %.1f / %.1f MB)...", pct, mb, totalBytes / (1024.0 * 1024.0));
+                                              } else {
+                                                  state.progress = (int) Math.min(95L, Math.round(95.0 * (1.0 - Math.exp(-mb / 12.0))));
+                                                  state.stepLabel = String.format(Locale.US, "Mengunduh video FB (%.1f MB tersimpan)...", mb);
+                                              }
+                                              updateBgForeground("Mengunduh Video Facebook", state.stepLabel, state.progress);
+                                          }
+                                      }
+
+                                      if (totalBytes <= 0L || downloaded >= totalBytes) {
+                                          break;
+                                      }
+                                      throw new Exception("Koneksi terputus sebelum unduhan selesai.");
+                                  } catch (Exception loopErr) {
+                                      retries++;
+                                      if (retries <= MAX_RETRIES) {
+                                          state.stepLabel = String.format(Locale.US, "Menyambung ulang unduhan (%.1f MB tersimpan, percobaan %d)...", downloaded / (1024.0 * 1024.0), retries);
+                                          updateBgForeground("Mengunduh Video Facebook", state.stepLabel, state.progress);
+                                          try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
+                                          continue;
+                                      }
+                                      throw loopErr;
+                                  } finally {
+                                      if (conn != null) {
+                                          conn.disconnect();
+                                      }
+                                  }
+                              }
+
+                              if (!outFile.exists() || outFile.length() == 0L) {
+                                  throw new Exception("File unduhan kosong. Coba ulangi atau gunakan Upload Lokal.");
+                              }
+
+                              state.loadedBytes = outFile.length();
+                              state.totalBytes = Math.max(totalBytes, outFile.length());
+                              state.fileUri = Uri.fromFile(outFile).toString();
+                              state.progress = 100;
+                              state.stepLabel = String.format(Locale.US, "Unduhan selesai (%.1f MB) · Mempersiapkan pemotongan...", outFile.length() / (1024.0 * 1024.0));
+                              state.status = "completed";
+                          } catch (Exception e) {
+                              state.error = e.getMessage() != null ? e.getMessage() : "Gagal mengunduh video Facebook.";
+                              state.status = "error";
+                          } finally {
+                              releaseBgForeground();
+                          }
+                      });
+                  }
+
+                  @PluginMethod
+                  public void getFbDownloadProgress(PluginCall call) {
+                      String jobId = call.getString("jobId");
+                      DownloadJobState state = jobId != null ? DOWNLOAD_JOBS.get(jobId) : null;
+                      if (state == null) {
+                          call.reject("Job unduhan tidak ditemukan.");
+                          return;
+                      }
+                      JSObject ret = new JSObject();
+                      ret.put("jobId", state.jobId);
+                      ret.put("title", state.title);
+                      ret.put("createdAt", state.createdAt);
+                      ret.put("status", state.status);
+                      ret.put("progress", state.progress);
+                      ret.put("loadedBytes", state.loadedBytes);
+                      ret.put("totalBytes", state.totalBytes);
+                      ret.put("stepLabel", state.stepLabel);
+                      if (state.fileUri != null) {
+                          ret.put("fileUri", state.fileUri);
+                      }
+                      if (state.error != null) {
+                          ret.put("error", state.error);
+                      }
+                      call.resolve(ret);
+                  }
+
+                  @PluginMethod
+                  public void cleanupDownloadJob(PluginCall call) {
+                      String jobId = call.getString("jobId");
+                      if (jobId != null && !jobId.isEmpty()) {
+                          DOWNLOAD_JOBS.remove(jobId);
+                          File outFile = new File(getContext().getCacheDir(), "ReelsCutterDownloads/" + jobId + ".mp4");
+                          if (outFile.exists()) {
+                              outFile.delete();
+                          }
+                      }
+                      JSObject ret = new JSObject();
+                      ret.put("cleaned", true);
+                      call.resolve(ret);
+                  }
+
+                  @PluginMethod
+                  public void getActiveBackgroundJobs(PluginCall call) {
+                      JSObject ret = new JSObject();
+                      JSArray dlArr = new JSArray();
+                      for (DownloadJobState st : DOWNLOAD_JOBS.values()) {
+                          JSObject o = new JSObject();
+                          o.put("jobId", st.jobId);
+                          o.put("title", st.title);
+                          o.put("createdAt", st.createdAt);
+                          o.put("status", st.status);
+                          o.put("progress", st.progress);
+                          o.put("loadedBytes", st.loadedBytes);
+                          o.put("totalBytes", st.totalBytes);
+                          o.put("stepLabel", st.stepLabel);
+                          if (st.fileUri != null) o.put("fileUri", st.fileUri);
+                          if (st.error != null) o.put("error", st.error);
+                          dlArr.put(o);
+                      }
+
+                      JSArray cutArr = new JSArray();
+                      for (CutJobState st : CUT_JOBS.values()) {
+                          JSObject o = new JSObject();
+                          o.put("jobId", st.jobId);
+                          o.put("title", st.title);
+                          o.put("createdAt", st.createdAt);
+                          o.put("status", st.status);
+                          o.put("progress", st.progress);
+                          o.put("stepLabel", st.stepLabel);
+                          o.put("durationSec", st.durationSec);
+                          o.put("width", st.width);
+                          o.put("height", st.height);
+                          o.put("estimatedSegments", st.estimatedSegments);
+                          if (st.error != null) o.put("error", st.error);
+                          JSArray segArr = new JSArray();
+                          synchronized (st.segments) {
+                              for (CutSegmentMeta m : st.segments) {
+                                  JSObject sObj = new JSObject();
+                                  sObj.put("index", m.index);
+                                  sObj.put("filename", m.filename);
+                                  sObj.put("startTime", m.startTime);
+                                  sObj.put("endTime", m.endTime);
+                                  sObj.put("duration", m.duration);
+                                  sObj.put("sizeBytes", m.sizeBytes);
+                                  sObj.put("fileUri", m.fileUri);
+                                  segArr.put(sObj);
+                              }
+                          }
+                          o.put("segments", segArr);
+                          cutArr.put(o);
+                      }
+
+                      ret.put("downloads", dlArr);
+                      ret.put("cuts", cutArr);
+                      call.resolve(ret);
+                  }
+
+                  private String normalizeVideoMime(String rawMime, String filenameOrUri) {
+                      String base = rawMime != null ? rawMime.split(";")[0].trim().toLowerCase(Locale.ROOT) : "";
+                      if (base.equals("video/mp4") || base.equals("video/webm") || base.equals("video/quicktime") || base.equals("video/x-matroska")) {
+                          return base;
+                      }
+                      String lower = filenameOrUri != null ? filenameOrUri.toLowerCase(Locale.ROOT) : "";
+                      return lower.endsWith(".webm") ? "video/webm" : "video/mp4";
+                  }
+
+                  private int readAudioSampleSafe(MediaExtractor audioEx, ByteBuffer[] audioBufRef) {
+                      try {
+                          return audioEx.readSampleData(audioBufRef[0], 0);
+                      } catch (IllegalArgumentException smallBuf) {
+                          audioBufRef[0] = ByteBuffer.allocateDirect(2 * 1024 * 1024);
+                          return audioEx.readSampleData(audioBufRef[0], 0);
+                      }
+                  }
+
+                  private long drainInterleavedAudio(
                       MediaExtractor audioEx,
                       int muxAudioTrack,
                       MediaMuxer muxer,
-                      ByteBuffer audioBuf,
+                      ByteBuffer[] audioBufRef,
                       long partStartUs,
-                      long endLimitUs
+                      long endLimitUs,
+                      long[] stateRefs
                   ) {
-                      if (audioEx == null || muxAudioTrack < 0) return -1L;
-                      long lastAudioUs = -1L;
+                      // stateRefs[0] = hasAudio (1 or 0), stateRefs[1] = lastAudioRelPtsUs, stateRefs[2] = lastAudioRawPtsUs
+                      if (audioEx == null || muxAudioTrack < 0 || stateRefs[0] == 0L) return stateRefs[2];
                       MediaCodec.BufferInfo aInfo = new MediaCodec.BufferInfo();
                       while (true) {
                           int sampleTrack = audioEx.getSampleTrackIndex();
-                          if (sampleTrack < 0) break;
-                          long aPts = audioEx.getSampleTime();
-                          if (aPts < 0) break;
-                          if (aPts < partStartUs) {
-                              audioEx.advance();
-                              continue;
-                          }
-                          if (endLimitUs >= 0 && aPts >= endLimitUs) {
+                          if (sampleTrack < 0) {
+                              stateRefs[0] = 0L;
                               break;
                           }
-                          int aSize = audioEx.readSampleData(audioBuf, 0);
-                          if (aSize < 0) break;
+                          long aPts = audioEx.getSampleTime();
+                          if (aPts < 0L) {
+                              stateRefs[0] = 0L;
+                              break;
+                          }
+                          if (aPts < partStartUs) {
+                              if (!audioEx.advance()) {
+                                  stateRefs[0] = 0L;
+                                  break;
+                              }
+                              continue;
+                          }
+                          if (endLimitUs >= 0L && aPts > endLimitUs) {
+                              break;
+                          }
+                          int aSize = readAudioSampleSafe(audioEx, audioBufRef);
+                          if (aSize < 0) {
+                              stateRefs[0] = 0L;
+                              break;
+                          }
+                          long aRelPts = Math.max(0L, aPts - partStartUs);
+                          if (stateRefs[1] >= 0L && aRelPts <= stateRefs[1]) {
+                              aRelPts = stateRefs[1] + 1L;
+                          }
                           aInfo.offset = 0;
                           aInfo.size = aSize;
-                          aInfo.presentationTimeUs = Math.max(0L, aPts - partStartUs);
+                          aInfo.presentationTimeUs = aRelPts;
                           aInfo.flags = (audioEx.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                               ? MediaCodec.BUFFER_FLAG_KEY_FRAME
                               : 0;
-                          muxer.writeSampleData(muxAudioTrack, audioBuf, aInfo);
-                          lastAudioUs = aPts;
-                          audioEx.advance();
+                          muxer.writeSampleData(muxAudioTrack, audioBufRef[0], aInfo);
+                          stateRefs[1] = aRelPts;
+                          if (aPts > stateRefs[2]) {
+                              stateRefs[2] = aPts;
+                          }
+                          if (!audioEx.advance()) {
+                              stateRefs[0] = 0L;
+                              break;
+                          }
                       }
-                      return lastAudioUs;
+                      return stateRefs[2];
                   }
 
                   @PluginMethod
@@ -362,6 +976,8 @@ jobs:
                       double intervalSecRaw = call.getDouble("intervalSeconds", 900.0);
                       boolean autoCut = Boolean.TRUE.equals(call.getBoolean("autoCut", true));
                       String baseFilename = call.getString("baseFilename", "ReelsCutter_Video");
+                      String title = call.getString("title", baseFilename);
+                      String createdAt = call.getString("createdAt", "");
 
                       if (jobId == null || jobId.isEmpty() || uriStr == null || uriStr.isEmpty()) {
                           call.reject("Parameter jobId dan uri wajib diisi.");
@@ -369,6 +985,9 @@ jobs:
                       }
 
                       CutJobState state = new CutJobState();
+                      state.jobId = jobId;
+                      state.title = title;
+                      state.createdAt = createdAt;
                       CUT_JOBS.put(jobId, state);
 
                       JSObject startedRet = new JSObject();
@@ -377,6 +996,7 @@ jobs:
                       call.resolve(startedRet);
 
                       CUT_EXECUTOR.execute(() -> {
+                          acquireBgForeground("Memotong Video Latar Belakang", "Mempersiapkan pemotongan video...", 0);
                           MediaMetadataRetriever mmr = new MediaMetadataRetriever();
                           MediaExtractor videoEx = new MediaExtractor();
                           MediaExtractor audioEx = null;
@@ -475,12 +1095,19 @@ jobs:
                                   maxBuf = Math.max(maxBuf, videoFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE));
                               }
                               ByteBuffer videoBuf = ByteBuffer.allocateDirect(maxBuf);
-                              ByteBuffer audioBuf = ByteBuffer.allocateDirect(512 * 1024);
+                              ByteBuffer[] audioBufRef = new ByteBuffer[]{ ByteBuffer.allocateDirect(512 * 1024) };
 
                               int partIdx = 1;
                               long partStartUs = -1L;
                               long targetCutUs = Long.MAX_VALUE;
                               long lastVideoSampleUs = 0L;
+                              long lastVideoRelPtsUs = -1L;
+                              // [hasAudio, lastAudioRelPtsUs, lastAudioRawPtsUs]
+                              long[] audioStateRefs = new long[]{
+                                  (audioEx != null && audioFormat != null) ? 1L : 0L,
+                                  -1L,
+                                  -1L
+                              };
                               int framesSinceTarget = 0;
 
                               String partFilename = String.format(Locale.US, "%s_Part_%02d%s", baseFilename, partIdx, outExt);
@@ -508,6 +1135,10 @@ jobs:
                                   if (sampleSize < 0) break;
 
                                   long samplePtsUs = videoEx.getSampleTime();
+                                  if (samplePtsUs < 0L) {
+                                      if (!videoEx.advance()) break;
+                                      continue;
+                                  }
                                   int exFlags = videoEx.getSampleFlags();
                                   boolean isKey = (exFlags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0;
 
@@ -518,9 +1149,9 @@ jobs:
 
                                   if (autoCut && samplePtsUs >= targetCutUs && wroteVideoInPart) {
                                       framesSinceTarget++;
-                                      boolean remainingEnough = (totalDurationUs <= 0L) || (totalDurationUs - samplePtsUs > 1_500_000L);
-                                      if (remainingEnough && (isKey || framesSinceTarget > 300)) {
-                                          drainAudioUntil(audioEx, muxAudioTrack, activeMuxer, audioBuf, partStartUs, samplePtsUs);
+                                      boolean remainingEnough = (totalDurationUs <= 0L) || (totalDurationUs - samplePtsUs > 2_000_000L);
+                                      if (remainingEnough && (isKey || framesSinceTarget > 1800)) {
+                                          drainInterleavedAudio(audioEx, muxAudioTrack, activeMuxer, audioBufRef, partStartUs, samplePtsUs - 1L, audioStateRefs);
                                           activeMuxer.stop();
                                           activeMuxer.release();
                                           muxerStarted = false;
@@ -543,6 +1174,8 @@ jobs:
                                           targetCutUs = partStartUs + intervalUs;
                                           framesSinceTarget = 0;
                                           wroteVideoInPart = false;
+                                          lastVideoRelPtsUs = -1L;
+                                          audioStateRefs[1] = -1L;
 
                                           partFilename = String.format(Locale.US, "%s_Part_%02d%s", baseFilename, partIdx, outExt);
                                           partFile = new File(outDir, partFilename);
@@ -558,15 +1191,23 @@ jobs:
                                   }
 
                                   if (samplePtsUs < partStartUs && !isKey) {
-                                      videoEx.advance();
+                                      if (!videoEx.advance()) break;
                                       continue;
                                   }
 
+                                  // Interleave audio packets in PTS order so MPEG4Writer stays strictly synced for Facebook Reels
+                                  drainInterleavedAudio(audioEx, muxAudioTrack, activeMuxer, audioBufRef, partStartUs, samplePtsUs, audioStateRefs);
+
+                                  long vRelPts = Math.max(0L, samplePtsUs - partStartUs);
+                                  if (lastVideoRelPtsUs >= 0L && vRelPts <= lastVideoRelPtsUs) {
+                                      vRelPts = lastVideoRelPtsUs + 1L;
+                                  }
                                   vInfo.offset = 0;
                                   vInfo.size = sampleSize;
-                                  vInfo.presentationTimeUs = Math.max(0L, samplePtsUs - partStartUs);
+                                  vInfo.presentationTimeUs = vRelPts;
                                   vInfo.flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                                   activeMuxer.writeSampleData(muxVideoTrack, videoBuf, vInfo);
+                                  lastVideoRelPtsUs = vRelPts;
                                   wroteVideoInPart = true;
                                   if (samplePtsUs > lastVideoSampleUs) {
                                       lastVideoSampleUs = samplePtsUs;
@@ -589,15 +1230,17 @@ jobs:
                                           curSec / 3600L, (curSec % 3600L) / 60L, curSec % 60L,
                                           totSec / 3600L, (totSec % 3600L) / 60L, totSec % 60L
                                       );
+                                      updateBgForeground("Memotong Video Latar Belakang", state.stepLabel, pct);
                                   }
 
-                                  videoEx.advance();
+                                  if (!videoEx.advance()) break;
                               }
 
                               if (activeMuxer != null && muxerStarted) {
                                   if (wroteVideoInPart) {
-                                      long lastAudUs = drainAudioUntil(audioEx, muxAudioTrack, activeMuxer, audioBuf, Math.max(0L, partStartUs), -1L);
-                                      long finalEndUs = Math.max(lastVideoSampleUs, Math.max(totalDurationUs, lastAudUs));
+                                      long lastAudUs = drainInterleavedAudio(audioEx, muxAudioTrack, activeMuxer, audioBufRef, Math.max(0L, partStartUs), -1L, audioStateRefs);
+                                      long rawEndUs = Math.max(lastVideoSampleUs, lastAudUs);
+                                      long finalEndUs = rawEndUs > partStartUs ? rawEndUs : Math.max(lastVideoSampleUs, totalDurationUs);
                                       activeMuxer.stop();
                                       activeMuxer.release();
                                       muxerStarted = false;
@@ -648,6 +1291,7 @@ jobs:
                                   try { audioEx.release(); } catch (Exception ignored) {}
                               }
                               try { mmr.release(); } catch (Exception ignored) {}
+                              releaseBgForeground();
                           }
                       });
                   }
@@ -661,6 +1305,9 @@ jobs:
                           return;
                       }
                       JSObject ret = new JSObject();
+                      ret.put("jobId", state.jobId);
+                      ret.put("title", state.title);
+                      ret.put("createdAt", state.createdAt);
                       ret.put("status", state.status);
                       ret.put("progress", state.progress);
                       ret.put("stepLabel", state.stepLabel);
@@ -696,6 +1343,11 @@ jobs:
                           CUT_JOBS.remove(jobId);
                           File outDir = new File(getContext().getCacheDir(), "ReelsCutterJobs/" + jobId);
                           deleteRecursive(outDir);
+                          DOWNLOAD_JOBS.remove(jobId);
+                          File dlFile = new File(getContext().getCacheDir(), "ReelsCutterDownloads/" + jobId + ".mp4");
+                          if (dlFile.exists()) {
+                              dlFile.delete();
+                          }
                       }
                       JSObject ret = new JSObject();
                       ret.put("cleaned", true);
@@ -794,9 +1446,166 @@ jobs:
                   }
 
                   @PluginMethod
+                  public void normalizeMp4(PluginCall call) {
+                      String uriStr = call.getString("uri");
+                      String desiredName = call.getString("filename", "ReelsCutter_Video.mp4");
+                      String jobId = call.getString("jobId", "");
+                      if (uriStr == null || uriStr.isEmpty()) {
+                          call.reject("URI video kosong.");
+                          return;
+                      }
+                      CUT_EXECUTOR.execute(() -> {
+                          MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                          MediaExtractor videoEx = new MediaExtractor();
+                          MediaExtractor audioEx = null;
+                          MediaMuxer muxer = null;
+                          boolean muxerStarted = false;
+                          try {
+                              setRetrieverDataSource(mmr, uriStr);
+                              int rotation = parseIntSafe(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION), 0);
+                              long durationMs = parseLongSafe(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION), 0L);
+
+                              setExtractorDataSource(videoEx, uriStr);
+                              int videoTrackIdx = -1;
+                              int audioTrackIdx = -1;
+                              MediaFormat videoFormat = null;
+                              MediaFormat audioFormat = null;
+                              String videoMime = "";
+                              String audioMime = "";
+                              for (int i = 0; i < videoEx.getTrackCount(); i++) {
+                                  MediaFormat fmt = videoEx.getTrackFormat(i);
+                                  String mime = fmt.getString(MediaFormat.KEY_MIME);
+                                  if (mime == null) continue;
+                                  if (videoTrackIdx < 0 && mime.startsWith("video/")) {
+                                      videoTrackIdx = i;
+                                      videoFormat = fmt;
+                                      videoMime = mime.toLowerCase(Locale.ROOT);
+                                  } else if (audioTrackIdx < 0 && mime.startsWith("audio/")) {
+                                      audioTrackIdx = i;
+                                      audioFormat = fmt;
+                                      audioMime = mime.toLowerCase(Locale.ROOT);
+                                  }
+                              }
+                              boolean videoOk = videoTrackIdx >= 0 && videoFormat != null &&
+                                  (videoMime.contains("avc") || videoMime.contains("hevc") || videoMime.contains("mp4v"));
+                              boolean audioOk = audioTrackIdx < 0 || (audioFormat != null &&
+                                  (audioMime.contains("mp4a") || audioMime.contains("aac")));
+
+                              if (!videoOk || !audioOk) {
+                                  JSObject passthrough = new JSObject();
+                                  passthrough.put("uri", uriStr);
+                                  passthrough.put("normalized", false);
+                                  passthrough.put("durationSec", durationMs / 1000.0);
+                                  Uri u = Uri.parse(uriStr);
+                                  if ("file".equals(u.getScheme()) && u.getPath() != null) {
+                                      passthrough.put("sizeBytes", new File(u.getPath()).length());
+                                  }
+                                  call.resolve(passthrough);
+                                  return;
+                              }
+
+                              String dirSub = (jobId != null && !jobId.isEmpty()) ? jobId : ("norm_" + System.currentTimeMillis());
+                              File outDir = new File(getContext().getCacheDir(), "ReelsCutterJobs/" + dirSub);
+                              outDir.mkdirs();
+                              String cleanBase = desiredName.replaceAll("[^a-zA-Z0-9._-]+", "_");
+                              if (!cleanBase.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
+                                  cleanBase = cleanBase.replaceFirst("\\\\.[^.]+$", "") + ".mp4";
+                              }
+                              File outFile = new File(outDir, cleanBase);
+
+                              videoEx.selectTrack(videoTrackIdx);
+                              if (audioTrackIdx >= 0) {
+                                  audioEx = new MediaExtractor();
+                                  setExtractorDataSource(audioEx, uriStr);
+                                  audioEx.selectTrack(audioTrackIdx);
+                              }
+
+                              muxer = new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                              if (rotation != 0) muxer.setOrientationHint(rotation);
+                              int muxV = muxer.addTrack(videoFormat);
+                              int muxA = (audioEx != null && audioFormat != null) ? muxer.addTrack(audioFormat) : -1;
+                              muxer.start();
+                              muxerStarted = true;
+
+                              ByteBuffer vBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024);
+                              ByteBuffer[] aBufRef = new ByteBuffer[]{ ByteBuffer.allocateDirect(512 * 1024) };
+                              long[] audioStateRefs = new long[]{ (audioEx != null && muxA >= 0) ? 1L : 0L, -1L, -1L };
+                              MediaCodec.BufferInfo vInfo = new MediaCodec.BufferInfo();
+                              long basePtsUs = -1L;
+                              long lastVRel = -1L;
+                              long maxPtsUs = 0L;
+
+                              while (true) {
+                                  int vSize;
+                                  try {
+                                      vSize = videoEx.readSampleData(vBuf, 0);
+                                  } catch (IllegalArgumentException small) {
+                                      vBuf = ByteBuffer.allocateDirect(8 * 1024 * 1024);
+                                      vSize = videoEx.readSampleData(vBuf, 0);
+                                  }
+                                  if (vSize < 0) break;
+                                  long vPts = videoEx.getSampleTime();
+                                  if (vPts < 0L) {
+                                      if (!videoEx.advance()) break;
+                                      continue;
+                                  }
+                                  if (basePtsUs < 0L) basePtsUs = Math.max(0L, vPts);
+
+                                  drainInterleavedAudio(audioEx, muxA, muxer, aBufRef, basePtsUs, vPts, audioStateRefs);
+
+                                  long vRel = Math.max(0L, vPts - basePtsUs);
+                                  if (lastVRel >= 0L && vRel <= lastVRel) vRel = lastVRel + 1L;
+                                  vInfo.offset = 0;
+                                  vInfo.size = vSize;
+                                  vInfo.presentationTimeUs = vRel;
+                                  vInfo.flags = (videoEx.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                      ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                                  muxer.writeSampleData(muxV, vBuf, vInfo);
+                                  lastVRel = vRel;
+                                  if (vPts > maxPtsUs) maxPtsUs = vPts;
+                                  if (!videoEx.advance()) break;
+                              }
+
+                              drainInterleavedAudio(audioEx, muxA, muxer, aBufRef, Math.max(0L, basePtsUs), -1L, audioStateRefs);
+                              muxer.stop();
+                              muxer.release();
+                              muxerStarted = false;
+                              muxer = null;
+
+                              double realDur = basePtsUs >= 0L && maxPtsUs > basePtsUs
+                                  ? (maxPtsUs - basePtsUs) / 1_000_000.0
+                                  : durationMs / 1000.0;
+                              JSObject ret = new JSObject();
+                              ret.put("uri", Uri.fromFile(outFile).toString());
+                              ret.put("sizeBytes", outFile.length());
+                              ret.put("durationSec", realDur);
+                              ret.put("normalized", true);
+                              call.resolve(ret);
+                          } catch (Exception e) {
+                              JSObject fallback = new JSObject();
+                              fallback.put("uri", uriStr);
+                              fallback.put("normalized", false);
+                              call.resolve(fallback);
+                          } finally {
+                              if (muxer != null) {
+                                  if (muxerStarted) {
+                                      try { muxer.stop(); } catch (Exception ignored) {}
+                                  }
+                                  try { muxer.release(); } catch (Exception ignored) {}
+                              }
+                              try { videoEx.release(); } catch (Exception ignored) {}
+                              if (audioEx != null) {
+                                  try { audioEx.release(); } catch (Exception ignored) {}
+                              }
+                              try { mmr.release(); } catch (Exception ignored) {}
+                          }
+                      });
+                  }
+
+                  @PluginMethod
                   public void shareToFacebookReels(PluginCall call) {
                       String uriStr = call.getString("uri");
-                      String mimeType = call.getString("mimeType", "video/mp4");
+                      String rawMimeType = call.getString("mimeType", "video/mp4");
                       String caption = call.getString("caption", "");
 
                       if (uriStr == null || uriStr.isEmpty()) {
@@ -812,6 +1621,7 @@ jobs:
                               }
                           }
 
+                          String mimeType = normalizeVideoMime(rawMimeType, uriStr);
                           Uri parsed = Uri.parse(uriStr);
                           Uri contentUri = parsed;
                           if ("file".equals(parsed.getScheme()) && parsed.getPath() != null) {
@@ -839,7 +1649,7 @@ jobs:
                                       String label = ri.loadLabel(pm) != null
                                           ? ri.loadLabel(pm).toString().toLowerCase(Locale.ROOT)
                                           : "";
-                                      if (actName.contains("reel") || label.contains("reel")) {
+                                      if (actName.contains("reel") || actName.contains("fbshorts") || actName.contains("short") || label.contains("reel")) {
                                           reelsMatch = ri;
                                           break;
                                       }
@@ -848,12 +1658,15 @@ jobs:
                                   Intent sendIntent = new Intent(Intent.ACTION_SEND);
                                   sendIntent.setType(mimeType);
                                   sendIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                                  sendIntent.setClipData(ClipData.newRawUri("ReelsCutter Video", contentUri));
                                   if (caption != null && !caption.isEmpty()) {
                                       sendIntent.putExtra(Intent.EXTRA_TEXT, caption);
                                   }
                                   sendIntent.setPackage(pkg);
                                   sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                                  getContext().grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                  try {
+                                      getContext().grantUriPermission(pkg, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                  } catch (Exception ignored) {}
 
                                   if (reelsMatch != null && reelsMatch.activityInfo != null) {
                                       sendIntent.setComponent(new ComponentName(
@@ -878,7 +1691,7 @@ jobs:
                                   }
 
                                   Intent chooser = Intent.createChooser(sendIntent, "Pilih Reels di Facebook");
-                                  chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                  chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                                   getContext().startActivity(chooser);
                                   JSObject ret = new JSObject();
                                   ret.put("launched", "facebook-menu");
@@ -890,12 +1703,13 @@ jobs:
                           Intent sysIntent = new Intent(Intent.ACTION_SEND);
                           sysIntent.setType(mimeType);
                           sysIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                          sysIntent.setClipData(ClipData.newRawUri("ReelsCutter Video", contentUri));
                           if (caption != null && !caption.isEmpty()) {
                               sysIntent.putExtra(Intent.EXTRA_TEXT, caption);
                           }
                           sysIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                           Intent chooser = Intent.createChooser(sysIntent, "Pilih Facebook → Reels");
-                          chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                           getContext().startActivity(chooser);
                           JSObject ret = new JSObject();
                           ret.put("launched", "system-chooser");
@@ -912,7 +1726,12 @@ jobs:
           main_act = textwrap.dedent("""\\
               package com.limopancer.reelscutter;
 
+              import android.Manifest;
+              import android.content.pm.PackageManager;
+              import android.os.Build;
               import android.os.Bundle;
+              import androidx.core.app.ActivityCompat;
+              import androidx.core.content.ContextCompat;
               import com.getcapacitor.BridgeActivity;
 
               public class MainActivity extends BridgeActivity {
@@ -920,6 +1739,16 @@ jobs:
                   public void onCreate(Bundle savedInstanceState) {
                       registerPlugin(MediaSavePlugin.class);
                       super.onCreate(savedInstanceState);
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                              != PackageManager.PERMISSION_GRANTED) {
+                              ActivityCompat.requestPermissions(
+                                  this,
+                                  new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                                  1042
+                              );
+                          }
+                      }
                   }
               }
           """)
@@ -974,6 +1803,9 @@ export default function AdminPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [daysModalLic, setDaysModalLic] = useState<LicenseRecord | null>(null);
   const [daysModalInput, setDaysModalInput] = useState(30);
+  const [quotaModalLic, setQuotaModalLic] = useState<LicenseRecord | null>(null);
+  const [quotaModalLimit, setQuotaModalLimit] = useState(20);
+  const [quotaModalResetToday, setQuotaModalResetToday] = useState(false);
 
   // Filter & Search
   const [searchQuery, setSearchQuery] = useState('');
@@ -1175,19 +2007,36 @@ export default function AdminPanel({
 
   const handleLicenseAction = async (
     id: string,
-    type: 'extend' | 'set-days' | 'reset-device' | 'suspend' | 'activate' | 'revoke',
-    extraDays?: number
+    type:
+      | 'extend'
+      | 'set-days'
+      | 'reset-device'
+      | 'suspend'
+      | 'activate'
+      | 'revoke'
+      | 'edit'
+      | 'reset-quota',
+    opts?: number | { extraDays?: number; dailyLimit?: number; resetQuota?: boolean }
   ) => {
     if (!adminToken) return;
     setActionError(null);
     setActionBanner(null);
+    const payload =
+      typeof opts === 'number'
+        ? { type, extraDays: opts }
+        : {
+            type,
+            extraDays: opts?.extraDays,
+            dailyLimit: opts?.dailyLimit,
+            resetQuota: opts?.resetQuota,
+          };
     const resp = await fetch(apiUrl(`/api/admin/licenses/${id}`), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${adminToken}`,
       },
-      body: JSON.stringify({ type, extraDays }),
+      body: JSON.stringify(payload),
     });
     const data = (await resp.json().catch(() => ({}))) as { error?: string };
     if (resp.ok) {
@@ -1195,10 +2044,16 @@ export default function AdminPanel({
         type === 'reset-device'
           ? 'Kunci perangkat direset. User dapat mengaktifkan ulang di perangkat baru.'
           : type === 'extend'
-            ? `Masa sewa diperpanjang +${extraDays || 30} hari.`
+            ? `Masa sewa diperpanjang +${payload.extraDays || 30} hari.`
             : type === 'set-days'
-              ? `Batas waktu lisensi diatur menjadi ${extraDays || 30} hari.`
-              : 'Status lisensi diperbarui.'
+              ? `Batas waktu lisensi diatur menjadi ${payload.extraDays || 30} hari.`
+              : type === 'edit'
+                ? `Kuota harian lisensi diperbarui menjadi ${
+                    payload.dailyLimit === 0 ? 'Unlimited' : `${payload.dailyLimit} video/hari`
+                  }${payload.resetQuota ? ' dan pemakaian hari ini direset ke 0' : ''}.`
+                : type === 'reset-quota'
+                  ? 'Pemakaian kuota harian berhasil direset ke 0.'
+                  : 'Status lisensi diperbarui.'
       );
       await fetchOverview();
     } else {
@@ -1462,20 +2317,27 @@ export default function AdminPanel({
   // --- Render Auth Screen if not logged in as Admin ---
   if (!adminToken) {
     return (
-      <div className="max-w-md mx-auto px-6 py-16">
-        <div className="bg-white border border-slate-200 rounded-xl p-8">
-          <p className="text-xs font-medium text-slate-500 mb-1.5">
-            Panel Admin · limopancer.com/reels/
-          </p>
-          <h1 className="font-display text-xl font-bold text-slate-900">
-            {authStatus?.needsSetup
-              ? 'Atur Password Admin Pertama Kali'
-              : 'Masuk Panel Admin Sewa Lisensi'}
-          </h1>
-          <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+      <div className="max-w-md mx-auto px-6 py-16 rc-animate-in">
+        <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-8">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="w-10 h-10 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
+              <KeyRound className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="text-xs font-medium text-slate-500">
+                Panel Admin · limopancer.com/reels/
+              </p>
+              <h1 className="font-display text-xl font-bold text-slate-900 leading-tight">
+                {authStatus?.needsSetup
+                  ? 'Atur Password Admin Pertama Kali'
+                  : 'Masuk Panel Admin Sewa Lisensi'}
+              </h1>
+            </div>
+          </div>
+          <p className="text-xs text-slate-600 leading-relaxed">
             {authStatus?.needsSetup
               ? 'Belum ada password admin tersimpan. Buat password baru (min. 6 karakter) untuk mengunci panel admin dan mengelola kunci lisensi.'
-              : 'Masukkan password admin untuk mengelola penyewa, masa aktif kunci, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.'}
+              : 'Masukkan password admin untuk mengelola penyewa, masa aktif kunci, kuota harian, reset perangkat (1 User 1 Key), dan integrasi limopancer.com/reels/.'}
           </p>
 
           <form onSubmit={handleAdminAuthSubmit} className="mt-5 space-y-4">
@@ -1497,13 +2359,13 @@ export default function AdminPanel({
                     setAuthError(null);
                   }}
                   placeholder="Minimal 6 karakter"
-                  className="w-full pl-10 pr-4 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                  className="w-full pl-10 pr-4 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 transition-colors focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
                 />
               </div>
             </div>
 
             {authError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2">
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-start gap-2 rc-animate-in">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{authError}</span>
               </div>
@@ -1512,7 +2374,7 @@ export default function AdminPanel({
             <button
               type="submit"
               disabled={authLoading}
-              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg transition-all cursor-pointer rc-btn-press"
             >
               {authLoading
                 ? 'Memproses...'
@@ -1528,7 +2390,7 @@ export default function AdminPanel({
               <span>File ZIP Hosting &amp; GitHub APK Tersedia Setelah Login Admin:</span>
             </div>
             <ul className="space-y-0.5 text-blue-800 font-mono">
-              <li>1. newfixapk-github.zip (Build → newfixapk.apk)</li>
+              <li>1. reelscutapk.zip (Build → newfixapk.apk)</li>
               <li>2. newfixpanel.zip (Upload ke limopancer.com/reels/)</li>
               <li>3. ReelsCutter-Hosting-FullStack.zip (Opsional Node.js)</li>
             </ul>
@@ -1539,7 +2401,7 @@ export default function AdminPanel({
   }
 
   return (
-    <div className="max-w-[1320px] mx-auto px-6 py-8 space-y-8">
+    <div className="max-w-[1320px] mx-auto px-6 py-8 space-y-8 rc-animate-in">
       {/* Header Row */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
@@ -1555,7 +2417,7 @@ export default function AdminPanel({
           <button
             type="button"
             onClick={() => setActiveTab('export')}
-            className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+            className="px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap rc-btn-press"
           >
             <FolderArchive className="w-3.5 h-3.5" />
             <span>Unduh ZIP Hosting &amp; APK</span>
@@ -1563,14 +2425,14 @@ export default function AdminPanel({
           <button
             type="button"
             onClick={onOpenStudioAsAdmin}
-            className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer transition-colors whitespace-nowrap"
+            className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer transition-colors whitespace-nowrap rc-btn-press"
           >
             Buka Studio Video (Mode Admin)
           </button>
           <button
             type="button"
             onClick={() => void fetchOverview()}
-            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap rc-btn-press"
           >
             <RotateCcw className={`w-3.5 h-3.5 ${loadingOverview ? 'animate-spin' : ''}`} />
             <span>Segarkan</span>
@@ -1578,7 +2440,7 @@ export default function AdminPanel({
           <button
             type="button"
             onClick={onAdminLogout}
-            className="px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg cursor-pointer whitespace-nowrap"
+            className="px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg cursor-pointer whitespace-nowrap rc-btn-press"
           >
             Keluar Admin
           </button>
@@ -1586,29 +2448,49 @@ export default function AdminPanel({
       </div>
 
       {/* 4-Column KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
-        <div className="p-5">
-          <div className="text-xs text-slate-500">Total Kunci Lisensi</div>
-          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-            {stats.totalLicenses}
+      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl shadow-xs divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+        <div className="p-5 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-slate-500">Total Kunci Lisensi</div>
+            <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+              {stats.totalLicenses}
+            </div>
+          </div>
+          <div className="p-2 rounded-lg bg-slate-100 text-slate-700">
+            <KeyRound className="w-4 h-4" />
           </div>
         </div>
-        <div className="p-5">
-          <div className="text-xs text-slate-500">Lisensi Aktif</div>
-          <div className="mt-1 font-display text-2xl font-bold text-emerald-700 tabular-nums">
-            {stats.activeLicenses}
+        <div className="p-5 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-slate-500">Lisensi Aktif</div>
+            <div className="mt-1 font-display text-2xl font-bold text-emerald-700 tabular-nums">
+              {stats.activeLicenses}
+            </div>
+          </div>
+          <div className="p-2 rounded-lg bg-emerald-50 text-emerald-700">
+            <ShieldCheck className="w-4 h-4" />
           </div>
         </div>
-        <div className="p-5">
-          <div className="text-xs text-slate-500">Perangkat Terikat (1 User 1 Key)</div>
-          <div className="mt-1 font-display text-2xl font-bold text-blue-700 tabular-nums">
-            {stats.boundDevices}
+        <div className="p-5 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-slate-500">Perangkat Terikat</div>
+            <div className="mt-1 font-display text-2xl font-bold text-blue-700 tabular-nums">
+              {stats.boundDevices}
+            </div>
+          </div>
+          <div className="p-2 rounded-lg bg-blue-50 text-blue-700">
+            <Smartphone className="w-4 h-4" />
           </div>
         </div>
-        <div className="p-5">
-          <div className="text-xs text-slate-500">Video Diproses Hari Ini</div>
-          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-            {stats.jobsToday}
+        <div className="p-5 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-slate-500">Video Hari Ini</div>
+            <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+              {stats.jobsToday}
+            </div>
+          </div>
+          <div className="p-2 rounded-lg bg-slate-100 text-slate-700">
+            <Activity className="w-4 h-4" />
           </div>
         </div>
       </div>
@@ -2035,15 +2917,27 @@ export default function AdminPanel({
                                   setDaysModalLic(lic);
                                   setDaysModalInput(lic.durationDays || 30);
                                 }}
-                                className="px-2 py-1 text-[11px] font-medium border border-blue-200 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 cursor-pointer"
+                                className="px-2 py-1 text-[11px] font-medium border border-blue-200 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 cursor-pointer rc-btn-press"
                               >
                                 Atur Hari
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuotaModalLic(lic);
+                                  setQuotaModalLimit(lic.dailyLimit ?? 20);
+                                  setQuotaModalResetToday(false);
+                                }}
+                                className="px-2 py-1 text-[11px] font-medium border border-indigo-200 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 inline-flex items-center gap-1 cursor-pointer rc-btn-press"
+                              >
+                                <SlidersHorizontal className="w-3 h-3" />
+                                <span>Atur Kuota</span>
                               </button>
                               {lic.boundDeviceId && (
                                 <button
                                   type="button"
                                   onClick={() => void handleLicenseAction(lic.id, 'reset-device')}
-                                  className="px-2 py-1 text-[11px] font-medium border border-blue-200 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 cursor-pointer"
+                                  className="px-2 py-1 text-[11px] font-medium border border-blue-200 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 cursor-pointer rc-btn-press"
                                 >
                                   Reset HP/PC
                                 </button>
@@ -2394,7 +3288,7 @@ export default function AdminPanel({
                   <span>1. Paket GitHub → Build newfixapk.apk</span>
                 </div>
                 <h2 className="font-display text-base font-bold text-slate-900 mt-2">
-                  newfixapk-github.zip
+                  reelscutapk.zip
                 </h2>
                 <p className="text-xs text-slate-600 mt-2 leading-relaxed">
                   Upload ke GitHub untuk menghasilkan file{' '}
@@ -2449,22 +3343,22 @@ export default function AdminPanel({
                   type="button"
                   disabled={Boolean(exportingTarget)}
                   onClick={() =>
-                    void handleDownloadExportZip('github-apk', 'newfixapk-github.zip')
+                    void handleDownloadExportZip('github-apk', 'reelscutapk.zip')
                   }
                   className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
                   <span>
                     {exportingTarget === 'github-apk'
-                      ? 'Menyiapkan newfixapk-github.zip...'
-                      : 'Unduh newfixapk-github.zip'}
+                      ? 'Menyiapkan reelscutapk.zip...'
+                      : 'Unduh reelscutapk.zip'}
                   </span>
                 </button>
                 <button
                   type="button"
                   disabled={Boolean(exportingTarget)}
                   onClick={() =>
-                    void handleDirectBrowserDownload('github-apk', 'newfixapk-github.zip')
+                    void handleDirectBrowserDownload('github-apk', 'reelscutapk.zip')
                   }
                   className="w-full py-1.5 px-3 text-[11px] font-medium text-blue-700 hover:bg-blue-50 border border-blue-200 rounded-lg cursor-pointer transition-colors"
                 >
@@ -2613,8 +3507,8 @@ export default function AdminPanel({
       )}
 
       {daysModalLic && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl shadow-lg p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-4 rc-modal-in">
             <div>
               <h3 className="font-display text-base font-bold text-slate-900">
                 Atur Batas Waktu Key
@@ -2634,14 +3528,30 @@ export default function AdminPanel({
                 max={3650}
                 value={daysModalInput}
                 onChange={(e) => setDaysModalInput(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
               />
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[7, 30, 90, 365].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setDaysModalInput(d)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-colors ${
+                      daysModalInput === d
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {d} Hari
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setDaysModalLic(null)}
-                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer rc-btn-press"
               >
                 Batal
               </button>
@@ -2653,9 +3563,109 @@ export default function AdminPanel({
                   setDaysModalLic(null);
                   void handleLicenseAction(id, 'set-days', days);
                 }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer rc-btn-press"
               >
                 Simpan Batas Waktu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {quotaModalLic && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-4 rc-modal-in">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+                  <span>Atur Kuota Harian Key</span>
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Kunci: <strong className="font-mono">{quotaModalLic.key}</strong> ({quotaModalLic.customerName})
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
+              <span className="text-slate-600">Terpakai Hari Ini</span>
+              <span className="font-mono font-bold text-slate-900 tabular-nums">
+                {quotaModalLic.usageCountToday} /{' '}
+                {quotaModalLic.dailyLimit === 0 ? '∞ Unlimited' : quotaModalLic.dailyLimit}
+              </span>
+            </div>
+
+            <div>
+              <label htmlFor="modal-quota-input" className="block text-xs font-medium text-slate-700 mb-1">
+                Limit Video per Hari (0 = Unlimited)
+              </label>
+              <input
+                id="modal-quota-input"
+                type="number"
+                min={0}
+                max={1000}
+                value={quotaModalLimit}
+                onChange={(e) => setQuotaModalLimit(Math.max(0, Math.min(1000, Number(e.target.value))))}
+                className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-indigo-600"
+              />
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {[
+                  { label: 'Unlimited (0)', value: 0 },
+                  { label: '5/hr', value: 5 },
+                  { label: '15/hr', value: 15 },
+                  { label: '30/hr', value: 30 },
+                  { label: '50/hr', value: 50 },
+                  { label: '100/hr', value: 100 },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setQuotaModalLimit(preset.value)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-colors ${
+                      quotaModalLimit === preset.value
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg cursor-pointer text-xs text-indigo-950">
+              <input
+                type="checkbox"
+                checked={quotaModalResetToday}
+                onChange={(e) => setQuotaModalResetToday(e.target.checked)}
+                className="w-4 h-4 accent-indigo-600 rounded"
+              />
+              <span>Reset pemakaian hari ini menjadi 0</span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setQuotaModalLic(null)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer rc-btn-press"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = quotaModalLic.id;
+                  const limit = Math.max(0, Math.min(1000, Math.round(quotaModalLimit || 0)));
+                  const resetQuota = quotaModalResetToday;
+                  setQuotaModalLic(null);
+                  void handleLicenseAction(id, 'edit', {
+                    dailyLimit: limit,
+                    resetQuota,
+                  });
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg cursor-pointer rc-btn-press"
+              >
+                Simpan Kuota
               </button>
             </div>
           </div>

@@ -553,11 +553,20 @@ export function createLicense(params: {
 export function updateLicenseByAdmin(
   id: string,
   action: {
-    type: 'extend' | 'set-days' | 'reset-device' | 'suspend' | 'activate' | 'revoke' | 'edit';
+    type:
+      | 'extend'
+      | 'set-days'
+      | 'reset-device'
+      | 'suspend'
+      | 'activate'
+      | 'revoke'
+      | 'edit'
+      | 'reset-quota';
     extraDays?: number;
     customerName?: string;
     customerContact?: string;
     dailyLimit?: number;
+    resetQuota?: boolean;
     notes?: string;
   }
 ): LicenseRecord {
@@ -594,6 +603,11 @@ export function updateLicenseByAdmin(
       lic.boundDeviceLabel = undefined;
       break;
     }
+    case 'reset-quota': {
+      lic.usageDate = todayDateKey();
+      lic.usageCountToday = 0;
+      break;
+    }
     case 'suspend': {
       lic.status = 'suspended';
       break;
@@ -616,8 +630,12 @@ export function updateLicenseByAdmin(
       if (typeof action.customerContact === 'string') {
         lic.customerContact = action.customerContact.trim().slice(0, 80) || undefined;
       }
-      if (typeof action.dailyLimit === 'number') {
+      if (typeof action.dailyLimit === 'number' && Number.isFinite(action.dailyLimit)) {
         lic.dailyLimit = Math.min(1000, Math.max(0, Math.round(action.dailyLimit)));
+      }
+      if (action.resetQuota) {
+        lic.usageDate = todayDateKey();
+        lic.usageCountToday = 0;
       }
       if (typeof action.notes === 'string') {
         lic.notes = action.notes.trim().slice(0, 200) || undefined;

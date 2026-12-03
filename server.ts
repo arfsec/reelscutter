@@ -20,6 +20,7 @@ import {
   loginAdmin,
   recordLicenseJobUsage,
   signMediaAccess,
+  signToken,
   updateIntegrationSettings,
   updateLicenseByAdmin,
   validateActiveLicenseBearer,
@@ -547,8 +548,24 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/admin/export-package', requireAdminAuth, async (req: Request, res: Response) => {
+  app.post('/api/admin/export-ticket', requireAdminAuth, (_req: Request, res: Response) => {
+    const ticket = signToken({ role: 'export-zip' }, 300);
+    res.json({ ticket });
+  });
+
+  app.get('/api/admin/export-package', async (req: Request, res: Response) => {
     try {
+      const bearer = extractBearerToken(req);
+      const adminPayload = bearer ? verifyToken<AdminTokenPayload>(bearer) : null;
+      const rawTicket = typeof req.query.dlTicket === 'string' ? req.query.dlTicket.trim() : '';
+      const ticketPayload = rawTicket
+        ? verifyToken<{ role: string; exp: number }>(rawTicket)
+        : null;
+      if (adminPayload?.role !== 'admin' && ticketPayload?.role !== 'export-zip') {
+        res.status(401).json({ error: 'Akses admin diperlukan. Silakan masuk ke Panel Admin.' });
+        return;
+      }
+
       const rawTarget = String(req.query.target || 'hosting');
       const target: ExportPackageTarget =
         rawTarget === 'github-apk' || rawTarget === 'portal' ? rawTarget : 'hosting';

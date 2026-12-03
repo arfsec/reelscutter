@@ -1,9 +1,9 @@
-import { ZipArchive } from 'archiver';
 import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { Response } from 'express';
 import { promisify } from 'util';
+import zlib from 'zlib';
 import { getPublicLicenseInfo } from './licenseManager';
 
 const execFileAsync = promisify(execFile);
@@ -57,10 +57,15 @@ async function ensureProductionDistBuilt(): Promise<void> {
   }
 }
 
-function addDirectoryFiltered(
-  archive: ZipArchive,
+interface ZipEntryInput {
+  name: string;
+  data: Buffer;
+}
+
+function collectDirectoryEntries(
   dirPath: string,
   zipPrefix: string,
+  out: ZipEntryInput[],
   excludeNames: Set<string> = new Set()
 ): void {
   if (!fs.existsSync(dirPath)) return;
@@ -70,11 +75,96 @@ function addDirectoryFiltered(
     const fullPath = path.resolve(dirPath, entry.name);
     const zipPath = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      addDirectoryFiltered(archive, fullPath, zipPath, excludeNames);
+      collectDirectoryEntries(fullPath, zipPath, out, excludeNames);
     } else if (entry.isFile()) {
-      archive.file(fullPath, { name: zipPath });
+      out.push({ name: zipPath, data: fs.readFileSync(fullPath) });
     }
   }
+}
+
+export function buildStandardZipBuffer(entries: ZipEntryInput[]): Buffer {
+  const now = new Date();
+  const dosTime =
+    ((now.getUTCHours() & 0x1f) << 11) |
+    ((now.getUTCMinutes() & 0x3f) << 5) |
+    ((now.getUTCSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((Math.max(1980, now.getUTCFullYear()) - 1980) & 0x7f) << 9) |
+    (((now.getUTCMonth() + 1) & 0x0f) << 5) |
+    (now.getUTCDate() & 0x1f);
+
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const cleanName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    const nameBuf = Buffer.from(cleanName, 'utf8');
+    const rawData = entry.data;
+    const crc = zlib.crc32(rawData) >>> 0;
+
+    let method = 0;
+    let compData = rawData;
+    if (rawData.length > 0) {
+      const deflated = zlib.deflateRawSync(rawData, { level: 6 });
+      if (deflated.length < rawData.length) {
+        method = 8;
+        compData = deflated;
+      }
+    }
+
+    const flags = 0x0800; // UTF-8 filename, NO bit-3 data descriptor (classic PKZIP 2.0)
+
+    const localHdr = Buffer.alloc(30);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4);
+    localHdr.writeUInt16LE(flags, 6);
+    localHdr.writeUInt16LE(method, 8);
+    localHdr.writeUInt16LE(dosTime, 10);
+    localHdr.writeUInt16LE(dosDate, 12);
+    localHdr.writeUInt32LE(crc, 14);
+    localHdr.writeUInt32LE(compData.length, 18);
+    localHdr.writeUInt32LE(rawData.length, 22);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+    localHdr.writeUInt16LE(0, 28);
+
+    localParts.push(localHdr, nameBuf, compData);
+
+    const centralHdr = Buffer.alloc(46);
+    centralHdr.writeUInt32LE(0x02014b50, 0);
+    centralHdr.writeUInt16LE((3 << 8) | 20, 4); // Unix + PKZIP 2.0
+    centralHdr.writeUInt16LE(20, 6);
+    centralHdr.writeUInt16LE(flags, 8);
+    centralHdr.writeUInt16LE(method, 10);
+    centralHdr.writeUInt16LE(dosTime, 12);
+    centralHdr.writeUInt16LE(dosDate, 14);
+    centralHdr.writeUInt32LE(crc, 16);
+    centralHdr.writeUInt32LE(compData.length, 20);
+    centralHdr.writeUInt32LE(rawData.length, 24);
+    centralHdr.writeUInt16LE(nameBuf.length, 28);
+    centralHdr.writeUInt16LE(0, 30);
+    centralHdr.writeUInt16LE(0, 32);
+    centralHdr.writeUInt16LE(0, 34);
+    centralHdr.writeUInt16LE(0, 36);
+    centralHdr.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+    centralHdr.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHdr, nameBuf);
+    offset += localHdr.length + nameBuf.length + compData.length;
+  }
+
+  const centralDirBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDirBuf, eocd]);
 }
 
 function escapeHtmlAttr(raw: string): string {
@@ -2629,64 +2719,60 @@ export async function streamExportZipPackage(
     portal: 'newfixpanel.zip',
   };
 
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', `attachment; filename="${filenameMap[target]}"`);
-
-  const archive = new ZipArchive({ zlib: { level: 6 } });
-  archive.on('error', () => {
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'Gagal membuat arsip ZIP.' });
-    }
-  });
-  archive.pipe(res);
+  const entries: ZipEntryInput[] = [];
 
   if (target === 'portal') {
     const adminPortal = buildStandaloneAdminReelsFiles();
-    archive.append(adminPortal.html, { name: 'index.html' });
-    archive.append(adminPortal.css, { name: 'style.css' });
-    archive.append(adminPortal.js, { name: 'app.js' });
-    archive.append(adminPortal.php, { name: 'api.php' });
-    archive.append(adminPortal.htaccess, { name: '.htaccess' });
-    archive.append(adminPortal.readme, { name: 'README-NEWFIXPANEL.txt' });
-    await archive.finalize();
-    return;
-  }
-
-  const rootFiles = [
-    'package.json',
-    'tsconfig.json',
-    'vite.config.ts',
-    'index.html',
-    '.env.example',
-  ];
-  for (const f of rootFiles) {
-    const p = path.resolve(rootDir, f);
-    if (fs.existsSync(p)) {
-      archive.file(p, { name: f });
+    entries.push(
+      { name: 'index.html', data: Buffer.from(adminPortal.html, 'utf-8') },
+      { name: 'style.css', data: Buffer.from(adminPortal.css, 'utf-8') },
+      { name: 'app.js', data: Buffer.from(adminPortal.js, 'utf-8') },
+      { name: 'api.php', data: Buffer.from(adminPortal.php, 'utf-8') },
+      { name: '.htaccess', data: Buffer.from(adminPortal.htaccess, 'utf-8') },
+      { name: 'README-NEWFIXPANEL.txt', data: Buffer.from(adminPortal.readme, 'utf-8') }
+    );
+  } else {
+    const rootFiles = [
+      'package.json',
+      'tsconfig.json',
+      'vite.config.ts',
+      'index.html',
+      '.env.example',
+    ];
+    for (const f of rootFiles) {
+      const p = path.resolve(rootDir, f);
+      if (fs.existsSync(p)) {
+        entries.push({ name: f, data: fs.readFileSync(p) });
+      }
     }
-  }
 
-  // NEVER inject server.url into capacitor.config.json so APK always loads bundled dist/ (prevents 404 Page Not Found)
-  const capPath = path.resolve(rootDir, 'capacitor.config.json');
-  if (fs.existsSync(capPath)) {
-    try {
-      const capCfg = JSON.parse(fs.readFileSync(capPath, 'utf-8')) as Record<string, unknown>;
-      delete capCfg.server;
-      archive.append(JSON.stringify(capCfg, null, 2) + '\n', { name: 'capacitor.config.json' });
-    } catch {
-      archive.file(capPath, { name: 'capacitor.config.json' });
+    // NEVER inject server.url into capacitor.config.json so APK always loads bundled dist/ (prevents 404 Page Not Found)
+    const capPath = path.resolve(rootDir, 'capacitor.config.json');
+    if (fs.existsSync(capPath)) {
+      try {
+        const capCfg = JSON.parse(fs.readFileSync(capPath, 'utf-8')) as Record<string, unknown>;
+        delete capCfg.server;
+        entries.push({
+          name: 'capacitor.config.json',
+          data: Buffer.from(JSON.stringify(capCfg, null, 2) + '\n', 'utf-8'),
+        });
+      } catch {
+        entries.push({ name: 'capacitor.config.json', data: fs.readFileSync(capPath) });
+      }
     }
-  }
 
-  addDirectoryFiltered(archive, path.resolve(rootDir, 'dist'), 'dist');
-  addDirectoryFiltered(archive, path.resolve(rootDir, 'public'), 'public');
-  addDirectoryFiltered(archive, path.resolve(rootDir, 'server'), 'server');
-  if (fs.existsSync(path.resolve(rootDir, 'server.ts'))) {
-    archive.file(path.resolve(rootDir, 'server.ts'), { name: 'server.ts' });
-  }
+    collectDirectoryEntries(path.resolve(rootDir, 'dist'), 'dist', entries);
+    collectDirectoryEntries(path.resolve(rootDir, 'public'), 'public', entries);
+    collectDirectoryEntries(path.resolve(rootDir, 'server'), 'server', entries);
+    if (fs.existsSync(path.resolve(rootDir, 'server.ts'))) {
+      entries.push({
+        name: 'server.ts',
+        data: fs.readFileSync(path.resolve(rootDir, 'server.ts')),
+      });
+    }
 
-  if (target === 'hosting') {
-    const hostingReadme = `PANDUAN DEPLOY REELSCUTTER KE HOSTING (NODE.JS / VPS / CPANEL)
+    if (target === 'hosting') {
+      const hostingReadme = `PANDUAN DEPLOY REELSCUTTER KE HOSTING (NODE.JS / VPS / CPANEL)
 =================================================================
 Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Express di server.ts.
 
@@ -2704,38 +2790,50 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
    (Server berjalan di port 3000; arahkan Nginx/Apache/cPanel Proxy ke http://127.0.0.1:3000)
    Catatan: Panel Admin terpisah tersedia di newfixpanel.zip untuk limopancer.com/reels/.
 `;
-    archive.append(hostingReadme, { name: 'README-HOSTING.txt' });
-  } else {
-    addDirectoryFiltered(archive, path.resolve(rootDir, 'src'), 'src');
-    const envLines = [`VITE_LICENSE_API_URL=${licensePanelUrl}`];
-    if (videoServerUrl) {
-      envLines.push(`VITE_API_BASE_URL=${videoServerUrl}`);
-    }
-    archive.append(envLines.join('\n') + '\n', { name: '.env.production' });
-
-    const wfPath = path.resolve(rootDir, '.github', 'workflows', 'build-apk.yml');
-    if (fs.existsSync(wfPath)) {
-      let wfRaw = fs.readFileSync(wfPath, 'utf-8');
-      wfRaw = wfRaw.replace(
-        "default: 'https://limopancer.com/reels/api.php'",
-        `default: '${licensePanelUrl.replace(/'/g, '')}'`
-      );
-      if (videoServerUrl) {
-        wfRaw = wfRaw.replace(
-          "        default: ''",
-          `        default: '${videoServerUrl.replace(/'/g, '')}'`
-        );
-      }
-      archive.append(wfRaw, { name: '.github/workflows/build-apk.yml' });
+      entries.push({
+        name: 'README-HOSTING.txt',
+        data: Buffer.from(hostingReadme, 'utf-8'),
+      });
     } else {
-      addDirectoryFiltered(archive, path.resolve(rootDir, '.github'), '.github');
-    }
+      collectDirectoryEntries(path.resolve(rootDir, 'src'), 'src', entries);
+      const envLines = [`VITE_LICENSE_API_URL=${licensePanelUrl}`];
+      if (videoServerUrl) {
+        envLines.push(`VITE_API_BASE_URL=${videoServerUrl}`);
+      }
+      entries.push({
+        name: '.env.production',
+        data: Buffer.from(envLines.join('\n') + '\n', 'utf-8'),
+      });
 
-    if (fs.existsSync(path.resolve(rootDir, '.gitignore'))) {
-      archive.file(path.resolve(rootDir, '.gitignore'), { name: '.gitignore' });
-    }
+      const wfPath = path.resolve(rootDir, '.github', 'workflows', 'build-apk.yml');
+      if (fs.existsSync(wfPath)) {
+        let wfRaw = fs.readFileSync(wfPath, 'utf-8');
+        wfRaw = wfRaw.replace(
+          "default: 'https://limopancer.com/reels/api.php'",
+          `default: '${licensePanelUrl.replace(/'/g, '')}'`
+        );
+        if (videoServerUrl) {
+          wfRaw = wfRaw.replace(
+            "        default: ''",
+            `        default: '${videoServerUrl.replace(/'/g, '')}'`
+          );
+        }
+        entries.push({
+          name: '.github/workflows/build-apk.yml',
+          data: Buffer.from(wfRaw, 'utf-8'),
+        });
+      } else {
+        collectDirectoryEntries(path.resolve(rootDir, '.github'), '.github', entries);
+      }
 
-    const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI NEWFIXAPK.APK
+      if (fs.existsSync(path.resolve(rootDir, '.gitignore'))) {
+        entries.push({
+          name: '.gitignore',
+          data: fs.readFileSync(path.resolve(rootDir, '.gitignore')),
+        });
+      }
+
+      const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI NEWFIXAPK.APK
 ==============================================================
 Paket newfixapk-github.zip sudah dilengkapi source code terbaru, Tailwind CSS,
 konfigurasi Capacitor lokal (tanpa server.url agar tidak 404 Page Not Found),
@@ -2755,8 +2853,29 @@ LANGKAH MENJADI NEWFIXAPK.APK:
    newfixapk
 5. Ekstrak ZIP artifact tersebut untuk mendapatkan file newfixapk.apk siap install di Android.
 `;
-    archive.append(apkReadme, { name: 'README-GITHUB-APK.txt' });
+      entries.push({
+        name: 'README-GITHUB-APK.txt',
+        data: Buffer.from(apkReadme, 'utf-8'),
+      });
+    }
   }
 
-  await archive.finalize();
+  const zipBuffer = buildStandardZipBuffer(entries);
+  if (
+    zipBuffer.length < 22 ||
+    zipBuffer.readUInt32LE(0) !== 0x04034b50 ||
+    zipBuffer.readUInt32LE(zipBuffer.length - 22) !== 0x06054b50
+  ) {
+    throw new Error('Verifikasi struktur ZIP gagal sebelum dikirim.');
+  }
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${filenameMap[target]}"`);
+  res.setHeader('Content-Length', String(zipBuffer.length));
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, no-transform');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Type');
+  res.end(zipBuffer);
 }

@@ -87,11 +87,33 @@ jobs:
           fi
           npm run build
 
-      - name: Configure Capacitor Android
+      - name: Configure Capacitor Android & Plugins
         run: |
-          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem
+          npm install --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem @capacitor/share
           npx cap add android || true
           npx cap sync android
+          python3 - <<'PYEOF'
+          import os
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  xml = f.read()
+              perms = [
+                  "android.permission.INTERNET",
+                  "android.permission.READ_EXTERNAL_STORAGE",
+                  "android.permission.WRITE_EXTERNAL_STORAGE",
+                  "android.permission.READ_MEDIA_VIDEO",
+                  "android.permission.WAKE_LOCK",
+              ]
+              for p in perms:
+                  if p not in xml:
+                      extra = ' android:maxSdkVersion="32"' if p == "android.permission.WRITE_EXTERNAL_STORAGE" else ""
+                      xml = xml.replace("<application", f'<uses-permission android:name="{p}"{extra} />\\n    <application', 1)
+              if "usesCleartextTraffic" not in xml:
+                  xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(xml)
+          PYEOF
 
       - name: Build newfixapk Debug APK with Gradle
         run: |
@@ -432,6 +454,63 @@ export default function AdminPanel({
     }
   };
 
+  const buildExportQueryParams = (target: 'hosting' | 'github-apk' | 'portal'): URLSearchParams => {
+    const params = new URLSearchParams({ target });
+    if (target === 'github-apk') {
+      if (apkLicenseUrlInput.trim()) {
+        params.set('licenseUrl', apkLicenseUrlInput.trim());
+      }
+      if (apkServerUrlInput.trim()) {
+        params.set('serverUrl', apkServerUrlInput.trim());
+      }
+    }
+    return params;
+  };
+
+  const verifyZipBytes = (bytes: Uint8Array, expectedLengthHeader: string | null): void => {
+    if (bytes.byteLength < 64) {
+      throw new Error(
+        'File ZIP kosong atau rusak. Muat ulang halaman lalu coba unduh ulang.'
+      );
+    }
+    if (expectedLengthHeader) {
+      const expected = Number(expectedLengthHeader);
+      if (Number.isFinite(expected) && expected > 0 && bytes.byteLength !== expected) {
+        throw new Error(
+          `Unduhan ZIP terpotong (${bytes.byteLength} dari ${expected} byte). Silakan gunakan tombol "Unduh Langsung".`
+        );
+      }
+    }
+    if (
+      bytes[0] !== 0x50 ||
+      bytes[1] !== 0x4b ||
+      bytes[2] !== 0x03 ||
+      bytes[3] !== 0x04
+    ) {
+      throw new Error(
+        'Respons server bukan arsip ZIP valid (kemungkinan sesi habis atau terblokir proxy). Silakan login ulang admin.'
+      );
+    }
+    const scanStart = Math.max(0, bytes.byteLength - 65558);
+    let hasEocd = false;
+    for (let i = bytes.byteLength - 22; i >= scanStart; i--) {
+      if (
+        bytes[i] === 0x50 &&
+        bytes[i + 1] === 0x4b &&
+        bytes[i + 2] === 0x05 &&
+        bytes[i + 3] === 0x06
+      ) {
+        hasEocd = true;
+        break;
+      }
+    }
+    if (!hasEocd) {
+      throw new Error(
+        'Struktur ZIP tidak lengkap (End-of-Central-Directory tidak ditemukan). Gunakan tombol "Unduh Langsung" di bawah.'
+      );
+    }
+  };
+
   const handleDownloadExportZip = async (
     target: 'hosting' | 'github-apk' | 'portal',
     defaultFilename: string
@@ -440,17 +519,10 @@ export default function AdminPanel({
     setExportError(null);
     setExportingTarget(target);
     try {
-      const params = new URLSearchParams({ target });
-      if (target === 'github-apk') {
-        if (apkLicenseUrlInput.trim()) {
-          params.set('licenseUrl', apkLicenseUrlInput.trim());
-        }
-        if (apkServerUrlInput.trim()) {
-          params.set('serverUrl', apkServerUrlInput.trim());
-        }
-      }
+      const params = buildExportQueryParams(target);
       const resp = await fetch(apiUrl(`/api/admin/export-package?${params.toString()}`), {
         headers: { Authorization: `Bearer ${adminToken}` },
+        cache: 'no-store',
       });
       if (!resp.ok) {
         let msg = `Gagal membuat ZIP (${resp.status}).`;
@@ -462,7 +534,17 @@ export default function AdminPanel({
         }
         throw new Error(msg);
       }
-      const blob = await resp.blob();
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html') || ct.includes('application/json')) {
+        throw new Error(
+          'Server mengembalikan halaman HTML/JSON bukan file ZIP. Silakan muat ulang halaman dan masuk ulang sebagai admin.'
+        );
+      }
+      const ab = await resp.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      verifyZipBytes(bytes, resp.headers.get('content-length'));
+
+      const blob = new Blob([bytes], { type: 'application/zip' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -470,10 +552,51 @@ export default function AdminPanel({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-      setActionBanner(`Paket ${defaultFilename} (sudah termasuk CSS & konfigurasi) berhasil diunduh.`);
+      window.setTimeout(() => URL.revokeObjectURL(url), 120000);
+
+      const kbLabel =
+        bytes.byteLength >= 1024 * 1024
+          ? `${(bytes.byteLength / (1024 * 1024)).toFixed(2)} MB`
+          : `${(bytes.byteLength / 1024).toFixed(1)} KB`;
+      setActionBanner(
+        `Paket ${defaultFilename} (${kbLabel} · struktur ZIP terverifikasi valid) berhasil diunduh.`
+      );
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Gagal mengekspor paket ZIP.');
+    } finally {
+      setExportingTarget(null);
+    }
+  };
+
+  const handleDirectBrowserDownload = async (
+    target: 'hosting' | 'github-apk' | 'portal',
+    defaultFilename: string
+  ) => {
+    if (!adminToken) return;
+    setExportError(null);
+    setExportingTarget(`direct:${target}`);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/export-ticket'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const data = (await resp.json().catch(() => ({}))) as { ticket?: string; error?: string };
+      if (!resp.ok || !data.ticket) {
+        throw new Error(data.error || 'Gagal membuat tautan unduhan langsung.');
+      }
+      const params = buildExportQueryParams(target);
+      params.set('dlTicket', data.ticket);
+      const directUrl = apiUrl(`/api/admin/export-package?${params.toString()}`);
+      const a = document.createElement('a');
+      a.href = directUrl;
+      a.download = defaultFilename;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setActionBanner(`Unduhan langsung ${defaultFilename} dimulai lewat browser.`);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Gagal memulai unduhan langsung.');
     } finally {
       setExportingTarget(null);
     }
@@ -1509,21 +1632,35 @@ export default function AdminPanel({
                   <li>· Tampilan user tetap bersih tanpa menu Admin/ZIP</li>
                 </ul>
               </div>
-              <button
-                type="button"
-                disabled={Boolean(exportingTarget)}
-                onClick={() =>
-                  void handleDownloadExportZip('github-apk', 'newfixapk-github.zip')
-                }
-                className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {exportingTarget === 'github-apk'
-                    ? 'Menyiapkan newfixapk-github.zip...'
-                    : 'Unduh newfixapk-github.zip'}
-                </span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={Boolean(exportingTarget)}
+                  onClick={() =>
+                    void handleDownloadExportZip('github-apk', 'newfixapk-github.zip')
+                  }
+                  className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {exportingTarget === 'github-apk'
+                      ? 'Menyiapkan newfixapk-github.zip...'
+                      : 'Unduh newfixapk-github.zip'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(exportingTarget)}
+                  onClick={() =>
+                    void handleDirectBrowserDownload('github-apk', 'newfixapk-github.zip')
+                  }
+                  className="w-full py-1.5 px-3 text-[11px] font-medium text-blue-700 hover:bg-blue-50 border border-blue-200 rounded-lg cursor-pointer transition-colors"
+                >
+                  {exportingTarget === 'direct:github-apk'
+                    ? 'Membuka tautan unduhan...'
+                    : 'Unduh Langsung (Alternatif Browser)'}
+                </button>
+              </div>
             </div>
 
             {/* Package 2: newfixpanel.zip -> limopancer.com/reels/ */}
@@ -1546,21 +1683,35 @@ export default function AdminPanel({
                   <li>· Hanya minta Sandi Admin saat buka <span className="font-mono">limopancer.com/reels/</span></li>
                 </ul>
               </div>
-              <button
-                type="button"
-                disabled={Boolean(exportingTarget)}
-                onClick={() =>
-                  void handleDownloadExportZip('portal', 'newfixpanel.zip')
-                }
-                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {exportingTarget === 'portal'
-                    ? 'Menyiapkan newfixpanel.zip...'
-                    : 'Unduh newfixpanel.zip'}
-                </span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={Boolean(exportingTarget)}
+                  onClick={() =>
+                    void handleDownloadExportZip('portal', 'newfixpanel.zip')
+                  }
+                  className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {exportingTarget === 'portal'
+                      ? 'Menyiapkan newfixpanel.zip...'
+                      : 'Unduh newfixpanel.zip'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(exportingTarget)}
+                  onClick={() =>
+                    void handleDirectBrowserDownload('portal', 'newfixpanel.zip')
+                  }
+                  className="w-full py-1.5 px-3 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 border border-emerald-200 rounded-lg cursor-pointer transition-colors"
+                >
+                  {exportingTarget === 'direct:portal'
+                    ? 'Membuka tautan unduhan...'
+                    : 'Unduh Langsung (Alternatif Browser)'}
+                </button>
+              </div>
             </div>
 
             {/* Package 3: Hosting Full-Stack (Opsional Node.js) */}
@@ -1582,21 +1733,35 @@ export default function AdminPanel({
                   <li>· Membutuhkan Node.js 20+ &amp; FFmpeg di server</li>
                 </ul>
               </div>
-              <button
-                type="button"
-                disabled={Boolean(exportingTarget)}
-                onClick={() =>
-                  void handleDownloadExportZip('hosting', 'ReelsCutter-Hosting-FullStack.zip')
-                }
-                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {exportingTarget === 'hosting'
-                    ? 'Menyiapkan ZIP Hosting...'
-                    : 'Unduh ZIP Hosting (Opsional)'}
-                </span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={Boolean(exportingTarget)}
+                  onClick={() =>
+                    void handleDownloadExportZip('hosting', 'ReelsCutter-Hosting-FullStack.zip')
+                  }
+                  className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {exportingTarget === 'hosting'
+                      ? 'Menyiapkan ZIP Hosting...'
+                      : 'Unduh ZIP Hosting (Opsional)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(exportingTarget)}
+                  onClick={() =>
+                    void handleDirectBrowserDownload('hosting', 'ReelsCutter-Hosting-FullStack.zip')
+                  }
+                  className="w-full py-1.5 px-3 text-[11px] font-medium text-slate-700 hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer transition-colors"
+                >
+                  {exportingTarget === 'direct:hosting'
+                    ? 'Membuka tautan unduhan...'
+                    : 'Unduh Langsung (Alternatif Browser)'}
+                </button>
+              </div>
             </div>
           </div>
 

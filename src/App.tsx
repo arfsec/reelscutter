@@ -51,14 +51,103 @@ import {
 import {
   fetchFacebookVideoFile,
   runBrowserLocalVideoJob,
+  waitForForeground,
 } from './utils/browserVideoProcessor';
 import { getDeviceIdentity } from './utils/deviceFingerprint';
 
 const LICENSE_STORAGE_KEY = 'rc_license_auth_v1';
+const STUDIO_DRAFT_STORAGE_KEY = 'rc_studio_draft_v1';
+
+interface CapacitorFilesystemPlugin {
+  requestPermissions?: () => Promise<{ publicStorage?: string }>;
+  writeFile: (opts: {
+    path: string;
+    data: string;
+    directory: string;
+    recursive?: boolean;
+  }) => Promise<{ uri?: string }>;
+  getUri?: (opts: { path: string; directory: string }) => Promise<{ uri: string }>;
+}
+
+interface CapacitorSharePlugin {
+  share: (opts: {
+    title?: string;
+    text?: string;
+    url?: string;
+    files?: string[];
+    dialogTitle?: string;
+  }) => Promise<{ activityType?: string }>;
+}
+
+interface CapacitorBridgeWindow {
+  Capacitor?: {
+    Plugins?: {
+      Filesystem?: CapacitorFilesystemPlugin;
+      Share?: CapacitorSharePlugin;
+    };
+    registerPlugin?: <T>(pluginName: string) => T;
+    isPluginAvailable?: (pluginName: string) => boolean;
+  };
+}
+
+function getCapacitorPlugin<T>(name: 'Filesystem' | 'Share'): T | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (window as unknown as CapacitorBridgeWindow).Capacitor;
+  if (!cap) return null;
+  const existing = cap.Plugins?.[name];
+  if (existing) return existing as unknown as T;
+  if (typeof cap.registerPlugin === 'function') {
+    try {
+      return cap.registerPlugin<T>(name);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = res.indexOf(',');
+      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file video di perangkat.'));
+    reader.readAsDataURL(blob);
+  });
+}
 
 interface StoredLicenseAuth {
   token: string;
   session: ActiveLicenseSession;
+}
+
+interface StoredStudioDraft {
+  sourceType?: SourceType;
+  facebookUrl?: string;
+  fbPreview?: { title: string; thumbnailUrl?: string } | null;
+  autoCut?: boolean;
+  cutIntervalSeconds?: number;
+  muteBacksound?: boolean;
+  vocalMode?: VocalMode;
+  watermarkEnabled?: boolean;
+  watermarkText?: string;
+  partTitleOverlayEnabled?: boolean;
+  partTitleOverlayText?: string;
+}
+
+function readStoredStudioDraft(): StoredStudioDraft {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(STUDIO_DRAFT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as StoredStudioDraft;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 function readStoredLicenseAuth(): StoredLicenseAuth | null {
@@ -122,32 +211,77 @@ const WATERMARK_POSITIONS: Array<{ id: WatermarkPosition; label: string }> = [
 ];
 
 export default function App() {
+  const initialDraft = useMemo(() => readStoredStudioDraft(), []);
+
   // Source configuration
-  const [sourceType, setSourceType] = useState<SourceType>('facebook');
-  const [facebookUrl, setFacebookUrl] = useState('');
+  const [sourceType, setSourceType] = useState<SourceType>(initialDraft.sourceType || 'facebook');
+  const [facebookUrl, setFacebookUrl] = useState(initialDraft.facebookUrl || '');
   const [probingFb, setProbingFb] = useState(false);
-  const [fbPreview, setFbPreview] = useState<{ title: string; thumbnailUrl?: string } | null>(null);
+  const [fbPreview, setFbPreview] = useState<{ title: string; thumbnailUrl?: string } | null>(
+    initialDraft.fbPreview || null
+  );
   const [probeError, setProbeError] = useState<string | null>(null);
 
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Pipeline options
-  const [autoCut, setAutoCut] = useState(true);
-  const [cutIntervalSeconds, setCutIntervalSeconds] = useState(900); // Default 15 menit
-  const [muteBacksound, setMuteBacksound] = useState(true);
-  const [vocalMode, setVocalMode] = useState<VocalMode>('standard');
+  const [autoCut, setAutoCut] = useState(initialDraft.autoCut ?? true);
+  const [cutIntervalSeconds, setCutIntervalSeconds] = useState(
+    initialDraft.cutIntervalSeconds || 900
+  ); // Default 15 menit
+  const [muteBacksound, setMuteBacksound] = useState(initialDraft.muteBacksound ?? true);
+  const [vocalMode, setVocalMode] = useState<VocalMode>(initialDraft.vocalMode || 'standard');
 
-  const [watermarkEnabled, setWatermarkEnabled] = useState(true);
-  const [watermarkText, setWatermarkText] = useState('limopancer.com · Hak Cipta');
+  const [watermarkEnabled, setWatermarkEnabled] = useState(initialDraft.watermarkEnabled ?? true);
+  const [watermarkText, setWatermarkText] = useState(
+    initialDraft.watermarkText ?? 'limopancer.com · Hak Cipta'
+  );
   const [watermarkPosition, setWatermarkPosition] = useState<WatermarkPosition>('bottom-right');
   const [watermarkOpacity, setWatermarkOpacity] = useState(0.75);
   const [watermarkLogoFile, setWatermarkLogoFile] = useState<File | null>(null);
   const [watermarkLogoPreviewUrl, setWatermarkLogoPreviewUrl] = useState<string | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [partTitleOverlayEnabled, setPartTitleOverlayEnabled] = useState(true);
-  const [partTitleOverlayText, setPartTitleOverlayText] = useState('');
+  const [partTitleOverlayEnabled, setPartTitleOverlayEnabled] = useState(
+    initialDraft.partTitleOverlayEnabled ?? true
+  );
+  const [partTitleOverlayText, setPartTitleOverlayText] = useState(
+    initialDraft.partTitleOverlayText || ''
+  );
+
+  useEffect(() => {
+    try {
+      const payload: StoredStudioDraft = {
+        sourceType,
+        facebookUrl,
+        fbPreview,
+        autoCut,
+        cutIntervalSeconds,
+        muteBacksound,
+        vocalMode,
+        watermarkEnabled,
+        watermarkText,
+        partTitleOverlayEnabled,
+        partTitleOverlayText,
+      };
+      localStorage.setItem(STUDIO_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    sourceType,
+    facebookUrl,
+    fbPreview,
+    autoCut,
+    cutIntervalSeconds,
+    muteBacksound,
+    vocalMode,
+    watermarkEnabled,
+    watermarkText,
+    partTitleOverlayEnabled,
+    partTitleOverlayText,
+  ]);
 
   // Auth & SPA view state (tokens kept strictly in React memory)
   const detectAdminRoute = useCallback((): boolean => {
@@ -330,213 +464,284 @@ export default function App() {
     }
   }, []);
 
-  const handleDownloadSegment = useCallback(
-    async (seg: VideoSegment, filename: string, keyMarker: string) => {
-      setDownloadError(null);
-      setDownloadNotice(null);
+  const saveBlobToUserDevice = useCallback(
+    async (rawBlob: Blob, filename: string, keyMarker: string): Promise<string> => {
+      let outName = filename.includes('.') ? filename : `${filename}.mp4`;
+      if (rawBlob.type.includes('webm') && outName.toLowerCase().endsWith('.mp4')) {
+        outName = outName.replace(/\.mp4$/i, '.webm');
+      }
+
+      const fsPlugin = getCapacitorPlugin<CapacitorFilesystemPlugin>('Filesystem');
+      if (fsPlugin && typeof fsPlugin.writeFile === 'function') {
+        setDownloadProgress({
+          key: keyMarker,
+          label: `Menyimpan ${outName} ke perangkat...`,
+          pct: 60,
+        });
+        try {
+          await fsPlugin.requestPermissions?.();
+        } catch {
+          // ignore on Android 10+ scoped storage
+        }
+        const base64Data = await blobToBase64(rawBlob);
+        setDownloadProgress({
+          key: keyMarker,
+          label: `Menulis ${outName} ke folder Documents/ReelsCutter...`,
+          pct: 88,
+        });
+
+        const tryTargets: Array<{ dir: string; path: string; label: string }> = [
+          {
+            dir: 'DOCUMENTS',
+            path: `ReelsCutter/${outName}`,
+            label: `Documents/ReelsCutter/${outName}`,
+          },
+          {
+            dir: 'EXTERNAL_STORAGE',
+            path: `Download/ReelsCutter/${outName}`,
+            label: `Download/ReelsCutter/${outName}`,
+          },
+          {
+            dir: 'DATA',
+            path: `ReelsCutter/${outName}`,
+            label: `Penyimpanan Aplikasi/ReelsCutter/${outName}`,
+          },
+        ];
+
+        for (const target of tryTargets) {
+          try {
+            await fsPlugin.writeFile({
+              path: target.path,
+              data: base64Data,
+              directory: target.dir,
+              recursive: true,
+            });
+            return target.label;
+          } catch {
+            // try next accessible Android directory
+          }
+        }
+
+        // Last native resort: write to CACHE and trigger Share sheet so user can save to Files/Gallery/Reels
+        const sharePlugin = getCapacitorPlugin<CapacitorSharePlugin>('Share');
+        if (sharePlugin && typeof sharePlugin.share === 'function') {
+          const cacheWrite = await fsPlugin.writeFile({
+            path: `ReelsCutter/${outName}`,
+            data: base64Data,
+            directory: 'CACHE',
+            recursive: true,
+          });
+          const shareUri =
+            cacheWrite.uri ||
+            (await fsPlugin.getUri?.({ path: `ReelsCutter/${outName}`, directory: 'CACHE' }))?.uri;
+          if (shareUri) {
+            await sharePlugin.share({
+              title: outName,
+              files: [shareUri],
+              dialogTitle: 'Simpan atau Bagikan Video',
+            });
+            return `Dibagikan/disimpan melalui menu sistem (${outName})`;
+          }
+        }
+      }
+
+      if (isCapacitorNative()) {
+        throw new Error(
+          'Plugin penyimpanan perangkat belum aktif pada APK ini. Silakan pasang pembaruan APK terbaru.'
+        );
+      }
+
+      const blobUrl = URL.createObjectURL(rawBlob);
+      const anchor = document.createElement('a');
+      anchor.href = blobUrl;
+      anchor.download = outName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      return `Folder Download (${outName})`;
+    },
+    []
+  );
+
+  const fetchSegmentBlob = useCallback(
+    async (
+      seg: VideoSegment,
+      filename: string,
+      keyMarker: string
+    ): Promise<{ blob: Blob; outName: string }> => {
+      let outName = filename.includes('.') ? filename : `${filename}.mp4`;
       if (seg.streamUrl.startsWith('blob:') || seg.streamUrl.startsWith('data:')) {
-        const rawHref = seg.downloadUrl || seg.streamUrl;
-        let outName = filename.includes('.') ? filename : `${filename}.mp4`;
         setDownloadProgress({
           key: keyMarker,
           label: `Menyiapkan ${outName}...`,
-          pct: 20,
+          pct: 25,
         });
-        try {
-          const blob = await fetch(rawHref).then((r) => r.blob());
-          if (blob.type.includes('webm') && outName.toLowerCase().endsWith('.mp4')) {
-            outName = outName.replace(/\.mp4$/i, '.webm');
-          }
-          const capPlugins = (
-            window as unknown as {
-              Capacitor?: {
-                Plugins?: {
-                  Filesystem?: {
-                    requestPermissions?: () => Promise<{ publicStorage?: string }>;
-                    writeFile: (opts: {
-                      path: string;
-                      data: string;
-                      directory: string;
-                      recursive?: boolean;
-                    }) => Promise<{ uri?: string }>;
-                  };
-                };
-              };
-            }
-          ).Capacitor?.Plugins;
-
-          if (capPlugins?.Filesystem?.writeFile) {
-            setDownloadProgress({
-              key: keyMarker,
-              label: `Menyimpan ${outName} ke perangkat...`,
-              pct: 55,
-            });
-            try {
-              await capPlugins.Filesystem.requestPermissions?.();
-            } catch {
-              // ignore on Android 10+ scoped storage
-            }
-            const base64Data = await new Promise<string>((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onloadend = () => {
-                const res = typeof reader.result === 'string' ? reader.result : '';
-                const commaIdx = res.indexOf(',');
-                resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
-              };
-              reader.onerror = () => reject(new Error('Gagal membaca file video di perangkat.'));
-              reader.readAsDataURL(blob);
-            });
-            setDownloadProgress({
-              key: keyMarker,
-              label: `Menulis file ke folder Documents...`,
-              pct: 85,
-            });
-            let savedLocation = `Documents/ReelsCutter/${outName}`;
-            try {
-              await capPlugins.Filesystem.writeFile({
-                path: `ReelsCutter/${outName}`,
-                data: base64Data,
-                directory: 'DOCUMENTS',
-                recursive: true,
-              });
-            } catch {
-              await capPlugins.Filesystem.writeFile({
-                path: `ReelsCutter/${outName}`,
-                data: base64Data,
-                directory: 'DATA',
-                recursive: true,
-              });
-              savedLocation = `Penyimpanan Aplikasi/ReelsCutter/${outName}`;
-            }
-            setDownloadNotice(`Tersimpan: ${savedLocation}`);
-            return;
-          }
-
-          if (isCapacitorNative()) {
-            throw new Error(
-              'Plugin penyimpanan perangkat belum aktif pada APK ini. Silakan rebuild APK terbaru.'
-            );
-          }
-
-          const anchor = document.createElement('a');
-          anchor.href = rawHref;
-          anchor.download = outName;
-          document.body.appendChild(anchor);
-          anchor.click();
-          document.body.removeChild(anchor);
-          setDownloadNotice(`Mengunduh file ${outName}...`);
-          return;
-        } catch (err) {
-          setDownloadError(
-            err instanceof Error && err.message
-              ? err.message
-              : 'Gagal menyimpan video ke penyimpanan perangkat.'
-          );
-          return;
-        } finally {
-          setDownloadProgress((curr) => (curr?.key === keyMarker ? null : curr));
+        const blob = await fetch(seg.downloadUrl || seg.streamUrl).then((r) => r.blob());
+        if (blob.type.includes('webm') && outName.toLowerCase().endsWith('.mp4')) {
+          outName = outName.replace(/\.mp4$/i, '.webm');
         }
+        return { blob, outName };
       }
 
       setDownloadProgress({
         key: keyMarker,
-        label: `Menyiapkan ${filename}...`,
+        label: `Menyiapkan ${outName}...`,
         pct: 1,
       });
-      try {
-        const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks to bypass proxy 32MB limit
-        const chunks: BlobPart[] = [];
-        let offset = 0;
-        let totalSize = seg.sizeBytes || 0;
 
+      const CHUNK_SIZE = 1536 * 1024;
+      const chunks: BlobPart[] = [];
+      let offset = 0;
+      let totalSize = seg.sizeBytes || 0;
+      let retries = 0;
+      const MAX_RETRIES = 10;
+      let wentToBackground = false;
+      const trackBg = () => {
+        if (typeof document !== 'undefined' && document.hidden) {
+          wentToBackground = true;
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', trackBg);
+      }
+
+      try {
         while (true) {
+          await waitForForeground();
+          wentToBackground = false;
           const endByte =
             totalSize > 0
               ? Math.min(totalSize - 1, offset + CHUNK_SIZE - 1)
               : offset + CHUNK_SIZE - 1;
 
-          const resp = await fetch(apiUrl(seg.streamUrl), {
-            headers: {
-              Range: `bytes=${offset}-${endByte}`,
-              ...(activeStudioBearer ? { Authorization: `Bearer ${activeStudioBearer}` } : {}),
-            },
-          });
+          try {
+            const resp = await fetch(apiUrl(seg.streamUrl), {
+              headers: {
+                Range: `bytes=${offset}-${endByte}`,
+                ...(activeStudioBearer ? { Authorization: `Bearer ${activeStudioBearer}` } : {}),
+              },
+              cache: 'no-store',
+            });
 
-          if (resp.status !== 206 && resp.status !== 200) {
-            let errMsg = `Gagal mengunduh segmen (HTTP ${resp.status}).`;
-            try {
-              const errJson = (await resp.json()) as { error?: string };
-              if (errJson?.error) errMsg = errJson.error;
-            } catch {
-              // ignore non-json
+            if (resp.status !== 206 && resp.status !== 200) {
+              if (resp.status === 416 && totalSize > 0 && offset >= totalSize) {
+                break;
+              }
+              let errMsg = `Gagal mengunduh segmen (HTTP ${resp.status}).`;
+              try {
+                const errJson = (await resp.json()) as { error?: string };
+                if (errJson?.error) errMsg = errJson.error;
+              } catch {
+                // ignore non-json
+              }
+              throw new Error(errMsg);
             }
-            throw new Error(errMsg);
-          }
 
-          const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-          if (!contentType.includes('video/')) {
-            throw new Error('Respons server bukan file video MP4 yang valid.');
-          }
-
-          if (resp.status === 206) {
-            const contentRange = resp.headers.get('content-range') || '';
-            const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
-            if (match) {
-              totalSize = Number(match[3]);
+            const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+            if (!contentType.includes('video/')) {
+              throw new Error('Respons server bukan file video MP4 yang valid.');
             }
-          } else {
+
+            if (resp.status === 206) {
+              const contentRange = resp.headers.get('content-range') || '';
+              const match = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+              if (match) {
+                totalSize = Number(match[3]);
+              }
+              const buf = await resp.arrayBuffer();
+              if (buf.byteLength === 0) break;
+              chunks.push(buf);
+              offset += buf.byteLength;
+              retries = 0;
+
+              const pct =
+                totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 50;
+              setDownloadProgress({
+                key: keyMarker,
+                label: `Mengunduh Part ${String(seg.index).padStart(2, '0')} (${pct}% · ${(
+                  offset /
+                  (1024 * 1024)
+                ).toFixed(1)} MB)...`,
+                pct,
+              });
+
+              if (totalSize > 0 && offset >= totalSize) {
+                break;
+              }
+              continue;
+            }
+
+            // Full 200 OK fallback (server ignored Range): replace any partial buffer cleanly
             const len = Number(resp.headers.get('content-length') || 0);
             if (len > 0) totalSize = len;
-          }
-
-          const buf = await resp.arrayBuffer();
-          if (buf.byteLength === 0) break;
-
-          chunks.push(buf);
-          offset += buf.byteLength;
-
-          const pct =
-            totalSize > 0 ? Math.min(99, Math.round((offset / totalSize) * 100)) : 50;
-          setDownloadProgress({
-            key: keyMarker,
-            label: `Mengunduh Part ${String(seg.index).padStart(2, '0')} (${pct}% · ${(
-              offset /
-              (1024 * 1024)
-            ).toFixed(1)} MB)...`,
-            pct,
-          });
-
-          if (resp.status === 200 || (totalSize > 0 && offset >= totalSize)) {
+            const buf = await resp.arrayBuffer();
+            chunks.length = 0;
+            if (buf.byteLength > 0) {
+              chunks.push(buf);
+            }
+            offset = buf.byteLength;
             break;
+          } catch (err) {
+            retries += 1;
+            const wasHidden = typeof document !== 'undefined' && document.hidden;
+            const isNetworkAbort =
+              err instanceof TypeError ||
+              (err instanceof Error && err.name === 'AbortError');
+            if (
+              retries <= MAX_RETRIES &&
+              (wasHidden || wentToBackground || offset > 0 || isNetworkAbort)
+            ) {
+              setDownloadProgress({
+                key: keyMarker,
+                label: `Unduhan dijeda saat APK diminimize (${(offset / (1024 * 1024)).toFixed(1)} MB) — lanjut otomatis...`,
+                pct: totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 10,
+              });
+              await waitForForeground();
+              await new Promise<void>((r) => window.setTimeout(r, 600));
+              continue;
+            }
+            throw err;
           }
         }
-
-        const totalReceived = chunks.reduce(
-          (acc, item) => acc + (item instanceof ArrayBuffer ? item.byteLength : 0),
-          0
-        );
-        if (totalReceived === 0 || (totalSize > 0 && totalReceived < totalSize)) {
-          throw new Error('File unduhan tidak lengkap. Silakan coba ulangi.');
+      } finally {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', trackBg);
         }
+      }
 
-        const mp4Blob = new Blob(chunks, { type: 'video/mp4' });
-        const blobUrl = URL.createObjectURL(mp4Blob);
-        const anchor = document.createElement('a');
-        anchor.href = blobUrl;
-        anchor.download = filename.endsWith('.mp4') ? filename : `${filename}.mp4`;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      const totalReceived = chunks.reduce(
+        (acc, item) => acc + (item instanceof ArrayBuffer ? item.byteLength : 0),
+        0
+      );
+      if (totalReceived === 0 || (totalSize > 0 && totalReceived < totalSize)) {
+        throw new Error('File unduhan tidak lengkap. Silakan coba ulangi.');
+      }
+
+      return { blob: new Blob(chunks, { type: 'video/mp4' }), outName };
+    },
+    [activeStudioBearer]
+  );
+
+  const handleDownloadSegment = useCallback(
+    async (seg: VideoSegment, filename: string, keyMarker: string) => {
+      setDownloadError(null);
+      setDownloadNotice(null);
+      try {
+        const { blob, outName } = await fetchSegmentBlob(seg, filename, keyMarker);
+        const savedAt = await saveBlobToUserDevice(blob, outName, keyMarker);
+        setDownloadNotice(`Tersimpan: ${savedAt}`);
       } catch (err) {
         setDownloadError(
-          err instanceof Error ? err.message : 'Gagal mengunduh file MP4 secara utuh.'
+          err instanceof Error && err.message
+            ? err.message
+            : 'Gagal menyimpan file video ke penyimpanan perangkat.'
         );
       } finally {
         setDownloadProgress((curr) => (curr?.key === keyMarker ? null : curr));
       }
     },
-    [activeStudioBearer]
+    [fetchSegmentBlob, saveBlobToUserDevice]
   );
 
   const handleDownloadAllSequentially = useCallback(
@@ -556,19 +761,116 @@ export default function App() {
   );
 
   const handleUploadToFbReels = useCallback(
-    (seg: VideoSegment, seo: GeneratedSeoOutput) => {
+    async (seg: VideoSegment, seo: GeneratedSeoOutput) => {
       if (!activeJob) return;
       const key = `${activeJob.id}:${seg.index}`;
+      const uploadMarker = `upload:${key}`;
+      setDownloadError(null);
+      setDownloadNotice(null);
       void copyTextToClipboard(seo.fullText, key);
-      setUploadGuide({
-        partIndex: seg.index,
-        seoTitle: seo.title,
-        fullText: seo.fullText,
-        filename: seo.filename,
-        seg,
-      });
+
+      try {
+        const { blob, outName } = await fetchSegmentBlob(seg, seo.filename, uploadMarker);
+        const fsPlugin = getCapacitorPlugin<CapacitorFilesystemPlugin>('Filesystem');
+        const sharePlugin = getCapacitorPlugin<CapacitorSharePlugin>('Share');
+
+        if (
+          isCapacitorNative() &&
+          fsPlugin &&
+          typeof fsPlugin.writeFile === 'function' &&
+          sharePlugin &&
+          typeof sharePlugin.share === 'function'
+        ) {
+          setDownloadProgress({
+            key: uploadMarker,
+            label: `Menyiapkan ${outName} untuk dikirim ke Facebook Reels...`,
+            pct: 80,
+          });
+          const base64Data = await blobToBase64(blob);
+          const sharePath = `ReelsCutter/${outName}`;
+          const written = await fsPlugin.writeFile({
+            path: sharePath,
+            data: base64Data,
+            directory: 'CACHE',
+            recursive: true,
+          });
+          const fileUri =
+            written.uri ||
+            (await fsPlugin.getUri?.({ path: sharePath, directory: 'CACHE' }))?.uri;
+          if (fileUri) {
+            try {
+              await sharePlugin.share({
+                title: seo.title,
+                text: seo.fullText,
+                files: [fileUri],
+                dialogTitle: 'Pilih Facebook → Reels untuk Posting Otomatis',
+              });
+            } catch {
+              await sharePlugin.share({
+                title: seo.title,
+                text: seo.fullText,
+                url: fileUri,
+                dialogTitle: 'Pilih Facebook → Reels untuk Posting Otomatis',
+              });
+            }
+            setDownloadNotice(
+              `Video ${outName} & judul SEO dikirim ke menu Share! Pilih ikon Facebook → Reels untuk langsung posting.`
+            );
+            return;
+          }
+        }
+
+        // Mobile browser Web Share API Level 2 (attaches MP4 directly into Facebook / Reels app)
+        const mime = blob.type || 'video/mp4';
+        const videoFile = new File([blob], outName, { type: mime });
+        const navWithShare = navigator as unknown as {
+          canShare?: (data: { files?: File[] }) => boolean;
+          share?: (data: { files?: File[]; title?: string; text?: string }) => Promise<void>;
+        };
+        if (
+          typeof navWithShare.share === 'function' &&
+          typeof navWithShare.canShare === 'function' &&
+          navWithShare.canShare({ files: [videoFile] })
+        ) {
+          await navWithShare.share({
+            files: [videoFile],
+            title: seo.title,
+            text: seo.fullText,
+          });
+          setDownloadNotice(
+            `Video ${outName} dibagikan langsung ke aplikasi tujuan! Tempel judul SEO jika belum terisi otomatis.`
+          );
+          return;
+        }
+
+        // Desktop browser fallback: auto-save MP4 first + show quick upload guide & FB Reels create button
+        const savedAt = await saveBlobToUserDevice(blob, outName, uploadMarker);
+        setDownloadNotice(
+          `Video tersimpan (${savedAt}) & judul SEO disalin! Klik "Buka FB Reels Web" untuk mengunggah.`
+        );
+        setUploadGuide({
+          partIndex: seg.index,
+          seoTitle: seo.title,
+          fullText: seo.fullText,
+          filename: outName,
+          seg,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        setUploadGuide({
+          partIndex: seg.index,
+          seoTitle: seo.title,
+          fullText: seo.fullText,
+          filename: seo.filename,
+          seg,
+        });
+      } finally {
+        setDownloadProgress((curr) => (curr?.key === uploadMarker ? null : curr));
+      }
     },
-    [activeJob, copyTextToClipboard]
+    [activeJob, copyTextToClipboard, fetchSegmentBlob, saveBlobToUserDevice]
   );
 
   // Clean up object URL for logo preview
@@ -1025,7 +1327,7 @@ export default function App() {
               directUrl: probeData.videoUrl,
               title: fbTitle,
               token: latestBearer,
-              onProgress: (loadedMb, pct) => {
+              onProgress: (loadedMb, pct, statusNote) => {
                 const mappedProgress =
                   pct >= 0
                     ? Math.min(15, 8 + Math.round((pct / 100) * 7))
@@ -1034,9 +1336,10 @@ export default function App() {
                   status: 'downloading',
                   progress: mappedProgress,
                   stepLabel:
-                    pct >= 0
+                    statusNote ||
+                    (pct >= 0
                       ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
-                      : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`,
+                      : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`),
                   metadata: {
                     title: fbTitle!,
                     duration: 0,
@@ -2000,16 +2303,15 @@ export default function App() {
                           : `Unduh Part ${String(activeSegment.index).padStart(2, '0')}`}
                       </span>
                     </button>
-                    <a
-                      href="https://www.facebook.com/reels/create/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => handleUploadToFbReels(activeSegment, activeSegmentSeo)}
-                      className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    <button
+                      type="button"
+                      disabled={Boolean(downloadProgress)}
+                      onClick={() => void handleUploadToFbReels(activeSegment, activeSegmentSeo)}
+                      className="px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
                       <span>Upload FB Reels</span>
-                    </a>
+                    </button>
                   </div>
                 )}
               </div>
@@ -2399,17 +2701,24 @@ export default function App() {
                 <div className="px-6 py-4 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-4">
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-blue-950">
-                      Judul SEO Part {String(uploadGuide.partIndex).padStart(2, '0')} disalin &amp; FB
-                      Reels dibuka
+                      Judul SEO Part {String(uploadGuide.partIndex).padStart(2, '0')} disalin &amp; video siap diunggah ke FB Reels
                     </p>
                     <p className="text-xs text-blue-900 mt-1 break-words">
-                      Pilih file <span className="font-mono font-semibold">{uploadGuide.filename}</span>{' '}
-                      secara manual dari Galeri/Download Anda di halaman Facebook Reels, lalu tempel
-                      (Paste) judul:{' '}
+                      File <span className="font-mono font-semibold">{uploadGuide.filename}</span>{' '}
+                      sudah disimpan otomatis. Klik <strong>Buka FB Reels Web</strong> lalu pilih video tersebut &amp; tempel judul:{' '}
                       <span className="font-medium">&ldquo;{uploadGuide.seoTitle}&rdquo;</span>
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <a
+                      href="https://www.facebook.com/reels/create/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Buka FB Reels Web</span>
+                    </a>
                     <button
                       type="button"
                       disabled={Boolean(downloadProgress)}
@@ -2422,7 +2731,7 @@ export default function App() {
                       }
                       className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-300 rounded-lg hover:bg-blue-100/70 whitespace-nowrap cursor-pointer"
                     >
-                      Unduh Video Ini
+                      Simpan Ulang MP4
                     </button>
                     <button
                       type="button"
@@ -2546,17 +2855,16 @@ export default function App() {
                                       : 'MP4'}
                                   </span>
                                 </button>
-                                <a
-                                  href="https://www.facebook.com/reels/create/"
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={() => handleUploadToFbReels(seg, seo)}
-                                  title="Salin judul SEO dan buka Facebook Reels untuk pilih video dari Galeri"
-                                  className="px-2.5 py-1.5 text-xs font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center gap-1"
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadProgress)}
+                                  onClick={() => void handleUploadToFbReels(seg, seo)}
+                                  title="Kirim langsung video & judul SEO ke postingan Facebook Reels"
+                                  className="px-2.5 py-1.5 text-xs font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
                                 >
                                   <ExternalLink className="w-3 h-3" />
                                   <span>Upload</span>
-                                </a>
+                                </button>
                               </div>
                             </td>
                           </tr>

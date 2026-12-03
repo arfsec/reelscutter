@@ -288,80 +288,238 @@ async function createDemoBlob(
   };
 }
 
+export async function waitForForeground(): Promise<void> {
+  if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        document.removeEventListener('visibilitychange', onVis);
+        window.removeEventListener('focus', onFocus);
+        resolve();
+      }
+    };
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') {
+        onVis();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
+  });
+  await new Promise<void>((r) => window.setTimeout(r, 400));
+}
+
+async function acquireScreenWakeLock(): Promise<() => void> {
+  try {
+    const nav = navigator as unknown as {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+    if (nav.wakeLock?.request) {
+      const sentinel = await nav.wakeLock.request('screen');
+      return () => {
+        void sentinel.release().catch(() => undefined);
+      };
+    }
+  } catch {
+    // ignore unsupported or battery-saver restrictions
+  }
+  return () => undefined;
+}
+
 export async function fetchFacebookVideoFile(params: {
   proxyUrl: string;
   directUrl?: string;
   title: string;
   token: string;
-  onProgress: (loadedMb: number, pct: number) => void;
+  onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
 }): Promise<File> {
-  const fetchStream = async (targetUrl: string, withAuthHeaders: boolean): Promise<Response> => {
+  const releaseWakeLock = await acquireScreenWakeLock();
+  const safeBase = params.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'fb_reels';
+
+  const doFetch = async (
+    targetUrl: string,
+    withAuthHeaders: boolean,
+    rangeHeader?: string
+  ): Promise<Response> => {
+    const headers: Record<string, string> = {};
+    if (withAuthHeaders) {
+      headers.Authorization = `Bearer ${params.token}`;
+      headers['X-License-Token'] = params.token;
+    }
+    if (rangeHeader) {
+      headers.Range = rangeHeader;
+    }
     return fetch(targetUrl, {
-      headers: withAuthHeaders
-        ? {
-            Authorization: `Bearer ${params.token}`,
-            'X-License-Token': params.token,
-          }
-        : undefined,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      cache: 'no-store',
     });
   };
 
-  let resp = await fetchStream(params.proxyUrl, true);
-  let ct = (resp.headers.get('content-type') || '').toLowerCase();
-  if ((!resp.ok || ct.includes('application/json') || ct.includes('text/html')) && params.directUrl) {
-    try {
-      const directResp = await fetchStream(params.directUrl, false);
-      const directCt = (directResp.headers.get('content-type') || '').toLowerCase();
-      if (directResp.ok && !directCt.includes('text/html') && !directCt.includes('application/json')) {
-        resp = directResp;
-        ct = directCt;
-      }
-    } catch {
-      // keep proxy response for error message
+  let wentToBackground = false;
+  const trackBg = () => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      wentToBackground = true;
     }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', trackBg);
   }
 
-  if (!resp.ok) {
-    let errMsg = `Gagal mengunduh video Facebook (HTTP ${resp.status}).`;
-    if (ct.includes('application/json')) {
+  try {
+    const CHUNK_BYTES = 1536 * 1024; // 1.5 MB resumable chunks
+    const chunks: BlobPart[] = [];
+    let loaded = 0;
+    let totalBytes = 0;
+    let useDirect = false;
+    let supportsRange = true;
+    let retries = 0;
+    const MAX_RETRIES = 10;
+
+    while (true) {
+      await waitForForeground();
+      wentToBackground = false;
+      const targetUrl = useDirect && params.directUrl ? params.directUrl : params.proxyUrl;
+      const withAuth = !useDirect;
+      const rangeEnd = totalBytes > 0 ? Math.min(totalBytes - 1, loaded + CHUNK_BYTES - 1) : loaded + CHUNK_BYTES - 1;
+      const rangeHdr = supportsRange ? `bytes=${loaded}-${rangeEnd}` : undefined;
+
       try {
-        const j = (await resp.json()) as { error?: string };
-        if (j?.error) errMsg = j.error;
-      } catch {
-        // ignore
+        let resp = await doFetch(targetUrl, withAuth, rangeHdr);
+        let ct = (resp.headers.get('content-type') || '').toLowerCase();
+
+        if (
+          !useDirect &&
+          (!resp.ok || ct.includes('application/json') || ct.includes('text/html')) &&
+          params.directUrl
+        ) {
+          try {
+            const directResp = await doFetch(params.directUrl, false, rangeHdr);
+            const directCt = (directResp.headers.get('content-type') || '').toLowerCase();
+            if (
+              directResp.ok &&
+              !directCt.includes('text/html') &&
+              !directCt.includes('application/json')
+            ) {
+              resp = directResp;
+              ct = directCt;
+              useDirect = true;
+            }
+          } catch {
+            // keep proxy response
+          }
+        }
+
+        if (!resp.ok && resp.status !== 206) {
+          if (resp.status === 416 && totalBytes > 0 && loaded >= totalBytes) {
+            break;
+          }
+          let errMsg = `Gagal mengunduh video Facebook (HTTP ${resp.status}).`;
+          if (ct.includes('application/json')) {
+            try {
+              const j = (await resp.json()) as { error?: string };
+              if (j?.error) errMsg = j.error;
+            } catch {
+              // ignore
+            }
+          }
+          throw new Error(errMsg);
+        }
+
+        if (ct.includes('text/html') || ct.includes('application/json')) {
+          throw new Error(
+            'Server mengembalikan respons bukan video MP4. Coba ulangi atau gunakan Upload Lokal.'
+          );
+        }
+
+        if (resp.status === 206) {
+          const cr = resp.headers.get('content-range') || '';
+          const m = cr.match(/bytes\s+\d+-\d+\/(\d+)/i);
+          if (m) {
+            totalBytes = Number(m[1]);
+          }
+          const buf = await resp.arrayBuffer();
+          if (buf.byteLength === 0) break;
+          chunks.push(buf);
+          loaded += buf.byteLength;
+          retries = 0;
+          const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
+          params.onProgress(loaded / (1024 * 1024), pct);
+          if (totalBytes > 0 && loaded >= totalBytes) {
+            break;
+          }
+          if (buf.byteLength < CHUNK_BYTES && totalBytes === 0) {
+            break;
+          }
+          continue;
+        }
+
+        // Server returned full 200 OK instead of 206 Range
+        supportsRange = false;
+        const lenHdr = Number(resp.headers.get('content-length') || 0);
+        if (lenHdr > 0 && loaded === 0) {
+          totalBytes = lenHdr;
+        }
+        if (!resp.body) {
+          const blob = await resp.blob();
+          return new File([blob], `${safeBase}.mp4`, { type: blob.type || 'video/mp4' });
+        }
+
+        const reader = resp.body.getReader();
+        // If we already had partial bytes before switching to 200 fallback, skip bytes already stored
+        let streamOffset = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            const prevOffset = streamOffset;
+            streamOffset += value.byteLength;
+            if (streamOffset <= loaded) {
+              continue;
+            }
+            const slice = prevOffset < loaded ? value.subarray(loaded - prevOffset) : value;
+            chunks.push(slice);
+            loaded += slice.byteLength;
+            const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
+            params.onProgress(loaded / (1024 * 1024), pct);
+          }
+        }
+        break;
+      } catch (err) {
+        retries += 1;
+        const wasHidden = typeof document !== 'undefined' && document.hidden;
+        const isNetworkAbort =
+          err instanceof TypeError ||
+          (err instanceof Error && err.name === 'AbortError');
+        if (retries <= MAX_RETRIES && (wasHidden || wentToBackground || loaded > 0 || isNetworkAbort)) {
+          params.onProgress(
+            loaded / (1024 * 1024),
+            totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1,
+            wasHidden || wentToBackground
+              ? `Unduhan dijeda saat APK diminimize (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan) — lanjut otomatis...`
+              : `Menyambung ulang unduhan (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan)...`
+          );
+          await waitForForeground();
+          await new Promise<void>((r) => window.setTimeout(r, 600));
+          supportsRange = true;
+          continue;
+        }
+        throw err;
       }
     }
-    throw new Error(errMsg);
-  }
-  if (ct.includes('text/html') || ct.includes('application/json')) {
-    throw new Error('Server mengembalikan respons bukan video MP4. Coba ulangi atau gunakan Upload Lokal.');
-  }
 
-  const totalBytes = Number(resp.headers.get('content-length') || 0);
-  if (!resp.body) {
-    const blob = await resp.blob();
-    return new File([blob], `${params.title.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'fb_reels'}.mp4`, {
-      type: blob.type || 'video/mp4',
-    });
-  }
-
-  const reader = resp.body.getReader();
-  const chunks: BlobPart[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
-      params.onProgress(loaded / (1024 * 1024), pct);
+    const blob = new Blob(chunks, { type: 'video/mp4' });
+    if (blob.size === 0) {
+      throw new Error('File video yang diunduh kosong. Coba ulangi atau gunakan Upload Lokal.');
     }
+    return new File([blob], `${safeBase}.mp4`, { type: 'video/mp4' });
+  } finally {
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', trackBg);
+    }
+    releaseWakeLock();
   }
-
-  const blob = new Blob(chunks, { type: 'video/mp4' });
-  const safeBase = params.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'fb_reels';
-  return new File([blob], `${safeBase}.mp4`, { type: 'video/mp4' });
 }
 
 export async function runBrowserLocalVideoJob(params: {
@@ -438,6 +596,7 @@ export async function runBrowserLocalVideoJob(params: {
       ? AudioContext
       : (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   let sharedAudioCtx: AudioContext | null = params.audioContext || null;
+  const releaseWakeLock = await acquireScreenWakeLock();
 
   try {
     const video = document.createElement('video');
@@ -674,18 +833,66 @@ export async function runBrowserLocalVideoJob(params: {
       await new Promise<void>((resolve) => {
         let rafId = 0;
         let finished = false;
+        let pausedByMinimize = false;
         let lastFrameAt = Date.now();
         const finishSegment = () => {
           if (finished) return;
           finished = true;
           video.pause();
           video.removeEventListener('ended', finishSegment);
+          document.removeEventListener('visibilitychange', handleBgToggle);
           cancelAnimationFrame(rafId);
           window.clearInterval(guardTimer);
           resolve();
         };
+        const handleBgToggle = () => {
+          if (finished) return;
+          if (document.hidden) {
+            pausedByMinimize = true;
+            video.pause();
+            if (recorder.state === 'recording') {
+              try {
+                recorder.pause();
+              } catch {
+                // ignore if pause unsupported
+              }
+            }
+            params.onJobUpdate(
+              makeBaseJob({
+                status: 'processing',
+                progress: Math.min(96, Math.round(partBasePct)),
+                stepLabel: `Dijeda saat APK diminimize (Part ${partNumber}/${totalParts}) — lanjut otomatis saat dibuka...`,
+                metadata: {
+                  title: sourceTitle,
+                  duration: totalDuration,
+                  width,
+                  height,
+                  hasAudio: true,
+                  audioChannels: 2,
+                  estimatedSegments: totalParts,
+                },
+                segments: [...segments],
+              })
+            );
+          } else if (pausedByMinimize) {
+            pausedByMinimize = false;
+            if (sharedAudioCtx?.state === 'suspended') {
+              void sharedAudioCtx.resume().catch(() => undefined);
+            }
+            if (recorder.state === 'paused') {
+              try {
+                recorder.resume();
+              } catch {
+                // ignore
+              }
+            }
+            void video.play().catch(() => undefined);
+          }
+        };
+        document.addEventListener('visibilitychange', handleBgToggle);
         video.addEventListener('ended', finishSegment);
         const guardTimer = window.setInterval(() => {
+          if (pausedByMinimize || document.hidden) return;
           if (Date.now() - lastFrameAt > 120 && !finished) {
             ctx.drawImage(video, 0, 0, width, height);
             drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
@@ -698,20 +905,22 @@ export async function runBrowserLocalVideoJob(params: {
         }, 120);
         const pump = () => {
           if (finished) return;
-          ctx.drawImage(video, 0, 0, width, height);
-          drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
-          lastFrameAt = Date.now();
-          emitRenderProgress();
-          if (video.currentTime >= endTime - 0.05 || video.ended) {
-            finishSegment();
-            return;
+          if (!pausedByMinimize && !document.hidden) {
+            ctx.drawImage(video, 0, 0, width, height);
+            drawOverlay(ctx, width, height, partNumber, totalParts, params.config, logoImg);
+            lastFrameAt = Date.now();
+            emitRenderProgress();
+            if (video.currentTime >= endTime - 0.05 || video.ended) {
+              finishSegment();
+              return;
+            }
           }
           rafId = requestAnimationFrame(pump);
         };
         rafId = requestAnimationFrame(pump);
       });
 
-      if (recorder.state === 'recording') {
+      if (recorder.state === 'recording' || recorder.state === 'paused') {
         await new Promise<void>((resolve) => {
           recorder.onstop = () => resolve();
           recorder.stop();
@@ -758,6 +967,7 @@ export async function runBrowserLocalVideoJob(params: {
     params.onJobUpdate(completed);
     return completed;
   } finally {
+    releaseWakeLock();
     if (sharedAudioCtx) {
       await sharedAudioCtx.close().catch(() => undefined);
     }

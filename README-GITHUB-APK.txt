@@ -1,13 +1,13 @@
 PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI NEWFIXAPK.APK
 ==============================================================
-Paket reelscutapk.zip sudah dilengkapi source code terbaru, Tailwind CSS,
+Paket rellscut.zip sudah dilengkapi source code terbaru, Tailwind CSS,
 konfigurasi Capacitor lokal (tanpa server.url agar tidak 404 Page Not Found),
 dan koneksi langsung ke Panel Admin Lisensi:
   https://limopancer.com/reels/api.php
 
 LANGKAH MENJADI NEWFIXAPK.APK:
 1. Buat repository baru di GitHub.com (atau timpa/update repository lama Anda).
-2. Ekstrak reelscutapk.zip, lalu upload semua isinya ke repository GitHub.
+2. Ekstrak rellscut.zip, lalu upload semua isinya ke repository GitHub.
    CATATAN PENTING JIKA FOLDER ".github" TIDAK BISA DI-UPLOAD LEWAT WEB GITHUB:
    - Upload semua file/folder lain selain ".github" terlebih dahulu, lalu Commit.
    - Di halaman repository GitHub klik "Add file" -> "Create new file".

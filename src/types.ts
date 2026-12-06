@@ -44,6 +44,8 @@ export interface VideoSegment {
   streamUrl: string;
   downloadUrl: string;
   nativeUri?: string;
+  uploadedToFb?: boolean;
+  uploadedAt?: string;
 }
 
 export interface VideoMetadata {

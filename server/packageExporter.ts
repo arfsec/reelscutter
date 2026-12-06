@@ -272,7 +272,7 @@ function buildStandaloneAdminReelsFiles(): {
           <div class="auth-info-box">
             <div class="auth-info-title">File ZIP Hosting &amp; GitHub APK Tersedia Setelah Login Admin:</div>
             <ul class="mono auth-info-list">
-              <li>1. reelscutapk.zip (Build → newfixapk.apk)</li>
+              <li>1. rellscut.zip (Build → newfixapk.apk)</li>
               <li>2. newfixpanel.zip (Upload ke limopancer.com/reels/)</li>
               <li>3. ReelsCutter-Hosting-FullStack.zip (Opsional Node.js)</li>
             </ul>
@@ -3147,7 +3147,7 @@ export async function streamExportZipPackage(
 
   const filenameMap: Record<ExportPackageTarget, string> = {
     hosting: 'ReelsCutter-Hosting-FullStack.zip',
-    'github-apk': 'reelscutapk.zip',
+    'github-apk': 'rellscut.zip',
     portal: 'newfixpanel.zip',
   };
 
@@ -3267,14 +3267,14 @@ Paket ini sudah berisi hasil compile CSS & JS di folder dist/ serta backend Expr
 
       const apkReadme = `PANDUAN UPLOAD KE GITHUB AGAR OTOMATIS MENJADI NEWFIXAPK.APK
 ==============================================================
-Paket reelscutapk.zip sudah dilengkapi source code terbaru, Tailwind CSS,
+Paket rellscut.zip sudah dilengkapi source code terbaru, Tailwind CSS,
 konfigurasi Capacitor lokal (tanpa server.url agar tidak 404 Page Not Found),
 dan koneksi langsung ke Panel Admin Lisensi:
   ${licensePanelUrl}
 ${videoServerUrl ? `Server Video Node.js Tambahan: ${videoServerUrl}\n` : ''}
 LANGKAH MENJADI NEWFIXAPK.APK:
 1. Buat repository baru di GitHub.com (atau timpa/update repository lama Anda).
-2. Ekstrak reelscutapk.zip, lalu upload semua isinya ke repository GitHub.
+2. Ekstrak rellscut.zip, lalu upload semua isinya ke repository GitHub.
    CATATAN PENTING JIKA FOLDER ".github" TIDAK BISA DI-UPLOAD LEWAT WEB GITHUB:
    - Upload semua file/folder lain selain ".github" terlebih dahulu, lalu Commit.
    - Di halaman repository GitHub klik "Add file" -> "Create new file".

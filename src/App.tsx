@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BatteryCharging,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   Download,
@@ -14,6 +16,7 @@ import {
   Loader2,
   Megaphone,
   Play,
+  Power,
   RotateCcw,
   Scissors,
   ShieldCheck,
@@ -57,11 +60,17 @@ import {
 import {
   fetchFacebookVideoFile,
   fetchFacebookVideoNative,
+  getNativeBackgroundStatus,
   listNativeBackgroundJobs,
   mapNativeCutSegments,
+  NativeBackgroundStatus,
   pollNativeCutJobUntilDone,
   pollNativeFbDownloadUntilDone,
+  requestNativeIgnoreBatteryOptimizations,
+  requestNativeNotificationPermission,
   runBrowserLocalVideoJob,
+  setNativePersistentBackgroundMode,
+  startNativeBackgroundKeepAlive,
 } from './utils/browserVideoProcessor';
 import { getDeviceIdentity } from './utils/deviceFingerprint';
 
@@ -70,6 +79,40 @@ const STUDIO_DRAFT_STORAGE_KEY = 'rc_studio_draft_v1';
 const LOCAL_JOBS_STORAGE_KEY = 'rc_local_jobs_v1';
 const ACTIVE_JOB_ID_STORAGE_KEY = 'rc_active_job_id_v1';
 const PENDING_FB_JOB_STORAGE_KEY = 'rc_pending_fb_job_v1';
+const UPLOADED_SEGMENTS_STORAGE_KEY = 'rc_uploaded_segments_v1';
+const TERMUX_BG_MODE_STORAGE_KEY = 'rc_termux_bg_mode_v1';
+
+function readStoredUploadedSegments(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(UPLOADED_SEGMENTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredUploadedSegments(map: Record<string, string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(UPLOADED_SEGMENTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredTermuxBgPref(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = localStorage.getItem(TERMUX_BG_MODE_STORAGE_KEY);
+    if (raw === null) return true;
+    return raw === 'true';
+  } catch {
+    return true;
+  }
+}
 
 interface PendingFbPipelineJob {
   jobId: string;
@@ -493,6 +536,125 @@ export default function App() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const reattachingJobIdsRef = useRef<Set<string>>(new Set());
 
+  // Uploaded segment tracking (jobId:segIndex -> ISO timestamp) + filter
+  const [uploadedSegmentsMap, setUploadedSegmentsMap] = useState<Record<string, string>>(() =>
+    readStoredUploadedSegments()
+  );
+  const [segmentUploadFilter, setSegmentUploadFilter] = useState<'all' | 'pending' | 'uploaded'>('all');
+
+  // Termux-like native background daemon mode state
+  const [termuxBgPref, setTermuxBgPref] = useState<boolean>(() => readStoredTermuxBgPref());
+  const [bgStatus, setBgStatus] = useState<NativeBackgroundStatus | null>(null);
+  const [togglingBgMode, setTogglingBgMode] = useState(false);
+  const [requestingBattery, setRequestingBattery] = useState(false);
+  const bgInitialSyncedRef = useRef(false);
+
+  useEffect(() => {
+    writeStoredUploadedSegments(uploadedSegmentsMap);
+  }, [uploadedSegmentsMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TERMUX_BG_MODE_STORAGE_KEY, String(termuxBgPref));
+    } catch {
+      // ignore
+    }
+  }, [termuxBgPref]);
+
+  useEffect(() => {
+    setSegmentUploadFilter('all');
+  }, [activeJobId]);
+
+  const toggleSegmentUploaded = useCallback(
+    (jobId: string, segIndex: number, nextUploaded: boolean) => {
+      const key = `${jobId}:${segIndex}`;
+      setUploadedSegmentsMap((prev) => {
+        const next = { ...prev };
+        if (nextUploaded) {
+          next[key] = new Date().toISOString();
+        } else {
+          delete next[key];
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const refreshNativeBgStatus = useCallback(async (allowAutoStart = false) => {
+    if (!isCapacitorNative()) return;
+    let st = await getNativeBackgroundStatus();
+    if (!st) return;
+    if (allowAutoStart && !bgInitialSyncedRef.current) {
+      bgInitialSyncedRef.current = true;
+      if (termuxBgPref && !st.daemonEnabled) {
+        await setNativePersistentBackgroundMode(true);
+        const refreshed = await getNativeBackgroundStatus();
+        if (refreshed) st = refreshed;
+      }
+    } else {
+      bgInitialSyncedRef.current = true;
+      if (st.daemonEnabled !== termuxBgPref) {
+        setTermuxBgPref(st.daemonEnabled);
+      }
+    }
+    setBgStatus(st);
+  }, [termuxBgPref]);
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return;
+    void refreshNativeBgStatus(true);
+    const onResumeBg = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshNativeBgStatus(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onResumeBg);
+    window.addEventListener('pageshow', onResumeBg);
+    return () => {
+      document.removeEventListener('visibilitychange', onResumeBg);
+      window.removeEventListener('pageshow', onResumeBg);
+    };
+  }, [refreshNativeBgStatus]);
+
+  const handleToggleTermuxBgMode = useCallback(async () => {
+    if (!isCapacitorNative() || togglingBgMode) return;
+    const nextVal = !termuxBgPref;
+    setTogglingBgMode(true);
+    try {
+      setTermuxBgPref(nextVal);
+      if (nextVal && bgStatus && !bgStatus.notificationsGranted) {
+        await requestNativeNotificationPermission();
+      }
+      await setNativePersistentBackgroundMode(nextVal);
+      const st = await getNativeBackgroundStatus();
+      if (st) setBgStatus(st);
+    } finally {
+      setTogglingBgMode(false);
+    }
+  }, [bgStatus, termuxBgPref, togglingBgMode]);
+
+  const handleRequestBatteryWhitelist = useCallback(async () => {
+    if (!isCapacitorNative() || requestingBattery) return;
+    setRequestingBattery(true);
+    try {
+      await requestNativeIgnoreBatteryOptimizations();
+      window.setTimeout(() => {
+        void refreshNativeBgStatus(false);
+      }, 900);
+    } finally {
+      setRequestingBattery(false);
+    }
+  }, [refreshNativeBgStatus, requestingBattery]);
+
+  const handleRequestBgNotifPermission = useCallback(async () => {
+    if (!isCapacitorNative()) return;
+    await requestNativeNotificationPermission();
+    window.setTimeout(() => {
+      void refreshNativeBgStatus(false);
+    }, 800);
+  }, [refreshNativeBgStatus]);
+
   useEffect(() => {
     writeStoredLocalJobs(jobs);
   }, [jobs]);
@@ -515,6 +677,7 @@ export default function App() {
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [uploadGuide, setUploadGuide] = useState<{
+    jobId: string;
     partIndex: number;
     seoTitle: string;
     fullText: string;
@@ -581,7 +744,7 @@ export default function App() {
       directory: Directory,
       onChunkPct?: (pct: number) => void
     ): Promise<string> => {
-      const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB per IPC write
+      const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB per IPC write for low-RAM safety
       let offset = 0;
       let uri = '';
       if (rawBlob.size === 0) {
@@ -979,10 +1142,11 @@ export default function App() {
             mimeType: mime,
             caption: seo.fullText,
           });
+          toggleSegmentUploaded(activeJob.id, seg.index, true);
           setDownloadNotice(
             res?.launched === 'facebook-reels'
-              ? `Video ${outName} langsung dibuka di Facebook Upload Reels! Judul SEO sudah disalin ke clipboard.`
-              : `Video ${outName} dibuka ke Facebook! Pilih "Reels" lalu tempel judul SEO yang sudah disalin.`
+              ? `Video ${outName} langsung dibuka di Facebook Upload Reels & ditandai Sudah Upload! Judul SEO sudah disalin.`
+              : `Video ${outName} dibuka ke Facebook & ditandai Sudah Upload! Pilih "Reels" lalu tempel judul SEO.`
           );
           return;
         }
@@ -1033,10 +1197,11 @@ export default function App() {
                 mimeType: mime,
                 caption: seo.fullText,
               });
+              toggleSegmentUploaded(activeJob.id, seg.index, true);
               setDownloadNotice(
                 res?.launched === 'facebook-reels'
-                  ? `Video ${outName} langsung dibuka di Facebook Upload Reels! Judul SEO sudah disalin ke clipboard untuk ditempel.`
-                  : `Video ${outName} dibuka ke aplikasi Facebook! Pilih "Reels" lalu tempel judul SEO yang sudah disalin.`
+                  ? `Video ${outName} langsung dibuka di Facebook Upload Reels & ditandai Sudah Upload! Judul SEO sudah disalin.`
+                  : `Video ${outName} dibuka ke aplikasi Facebook & ditandai Sudah Upload! Pilih "Reels" lalu tempel judul SEO.`
               );
               return;
             } catch {
@@ -1047,8 +1212,9 @@ export default function App() {
                   files: [finalShareUri],
                   dialogTitle: 'Pilih Facebook → Reels untuk Upload Video',
                 });
+                toggleSegmentUploaded(activeJob.id, seg.index, true);
                 setDownloadNotice(
-                  `Video ${outName} dikirim! Pilih ikon Facebook → Reels untuk upload postingan.`
+                  `Video ${outName} dikirim & ditandai Sudah Upload! Pilih ikon Facebook → Reels untuk upload.`
                 );
                 return;
               }
@@ -1072,18 +1238,21 @@ export default function App() {
             title: seo.title,
             text: seo.fullText,
           });
+          toggleSegmentUploaded(activeJob.id, seg.index, true);
           setDownloadNotice(
-            `Video ${outName} dibagikan langsung ke aplikasi tujuan! Tempel judul SEO jika belum terisi otomatis.`
+            `Video ${outName} dibagikan & ditandai Sudah Upload! Tempel judul SEO jika belum terisi otomatis.`
           );
           return;
         }
 
         // Desktop browser fallback: auto-save MP4 first + show quick upload guide & FB Reels create button
         const savedAt = await saveBlobToUserDevice(blob, outName, uploadMarker);
+        toggleSegmentUploaded(activeJob.id, seg.index, true);
         setDownloadNotice(
-          `Video tersimpan (${savedAt}) & judul SEO disalin! Klik "Buka FB Reels Web" untuk mengunggah.`
+          `Video tersimpan (${savedAt}), judul SEO disalin & ditandai Sudah Upload! Klik "Buka FB Reels Web" untuk mengunggah.`
         );
         setUploadGuide({
+          jobId: activeJob.id,
           partIndex: seg.index,
           seoTitle: seo.title,
           fullText: seo.fullText,
@@ -1095,6 +1264,7 @@ export default function App() {
           return;
         }
         setUploadGuide({
+          jobId: activeJob.id,
           partIndex: seg.index,
           seoTitle: seo.title,
           fullText: seo.fullText,
@@ -1110,6 +1280,7 @@ export default function App() {
       copyTextToClipboard,
       fetchSegmentBlob,
       saveBlobToUserDevice,
+      toggleSegmentUploaded,
       writeBlobInChunksToNative,
     ]
   );
@@ -1386,8 +1557,15 @@ export default function App() {
 
       for (const dl of nativeState.downloads || []) {
         const jId = dl.jobId || '';
-        if (!jId || activeCutIds.has(jId)) continue;
-        if (reattachingJobIdsRef.current.has(`dl:${jId}`)) continue;
+        if (
+          !jId ||
+          dl.cutAlreadyStarted ||
+          activeCutIds.has(jId) ||
+          reattachingJobIdsRef.current.has(`dl:${jId}`) ||
+          reattachingJobIdsRef.current.has(`cut:${jId}`)
+        ) {
+          continue;
+        }
         const cfg = pendingFb?.jobId === jId ? pendingFb.config : { ...fallbackConfig, sourceType: 'facebook' as SourceType };
         const dlTitle = dl.title || pendingFb?.fbTitle || 'Video Facebook Reels';
         const dlCreated = dl.createdAt || pendingFb?.createdAt || new Date().toISOString();
@@ -1408,12 +1586,14 @@ export default function App() {
         }
 
         reattachingJobIdsRef.current.add(`dl:${jId}`);
+        reattachingJobIdsRef.current.add(`cut:${jId}`);
         setActiveJobId(jId);
         void (async () => {
           try {
             let fileUri = dl.fileUri || '';
             let totalBytes = dl.totalBytes || dl.loadedBytes || 0;
-            if (dl.status === 'downloading' || !fileUri) {
+            let cutAlreadyStarted = Boolean(dl.cutAlreadyStarted);
+            if ((dl.status === 'downloading' || !fileUri) && !cutAlreadyStarted) {
               const doneDl = await pollNativeFbDownloadUntilDone({
                 jobId: jId,
                 onProgress: (loadedMb, pct, statusNote) => {
@@ -1447,12 +1627,14 @@ export default function App() {
               });
               fileUri = doneDl.fileUri;
               totalBytes = doneDl.totalBytes;
+              cutAlreadyStarted = Boolean(doneDl.cutAlreadyStarted);
             }
             const finished = await runBrowserLocalVideoJob({
               sourceType: 'facebook',
               videoFile: null,
               nativeSourceUri: fileUri,
               nativeSourceSizeBytes: totalBytes,
+              nativeCutAlreadyStarted: cutAlreadyStarted,
               watermarkLogoFile: null,
               config: cfg,
               existingJobId: jId,
@@ -1477,6 +1659,7 @@ export default function App() {
             });
           } finally {
             reattachingJobIdsRef.current.delete(`dl:${jId}`);
+            reattachingJobIdsRef.current.delete(`cut:${jId}`);
           }
         })();
       }
@@ -1666,199 +1849,180 @@ export default function App() {
     setSubmitting(true);
     try {
       if (!hasVideoBackendServer()) {
-        let currentLicenseToken = licenseToken;
-        if (currentLicenseToken) {
-          let consumeResp = await fetch(licenseUrl('/api/license/consume'), {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${currentLicenseToken}`,
-              'X-License-Token': currentLicenseToken,
-            },
-          });
-          if (consumeResp.status === 401) {
-            const renewed = await silentlyRenewLicenseToken();
-            if (renewed) {
-              currentLicenseToken = renewed;
-              consumeResp = await fetch(licenseUrl('/api/license/consume'), {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${renewed}`,
-                  'X-License-Token': renewed,
-                },
-              });
-            }
-          }
-          const consumeData = await parseJsonSafe<{
-            license?: ActiveLicenseSession;
-            error?: string;
-          }>(consumeResp);
-          if (consumeResp.status === 401) {
-            clearLicenseAuth();
-            setSubmitError(consumeData.error || 'Sesi lisensi berakhir.');
-            return;
-          }
-          if (!consumeResp.ok) {
-            setSubmitError(consumeData.error || 'Gagal memverifikasi kuota lisensi.');
-            return;
-          }
-          if (consumeData.license && currentLicenseToken) {
-            persistLicenseAuth(currentLicenseToken, consumeData.license);
-          }
-        }
+        const localJobId = `local-${Date.now()}`;
+        reattachingJobIdsRef.current.add(`dl:${localJobId}`);
+        reattachingJobIdsRef.current.add(`cut:${localJobId}`);
+        const stopInitialKeepAlive = isCapacitorNative()
+          ? await startNativeBackgroundKeepAlive(
+              'Memulai Proses ReelsCutter',
+              'Menjaga koneksi & layanan latar belakang tetap aktif...',
+              4
+            )
+          : async () => undefined;
 
-        const localConfig = {
-          sourceType,
-          ...(sourceType === 'facebook' ? { facebookUrl: facebookUrl.trim() } : {}),
-          autoCut,
-          cutIntervalMinutes: cutIntervalSeconds / 60,
-          cutIntervalSeconds,
-          muteBacksound,
-          vocalMode,
-          watermarkEnabled,
-          watermarkText,
-          watermarkPosition,
-          watermarkOpacity,
-          hasCustomLogo: Boolean(watermarkLogoFile),
-          partTitleOverlayEnabled,
-          partTitleOverlayText: partTitleOverlayText.trim() || undefined,
-        };
-
-        let localVideoFile: File | null = videoFile;
-        let nativeSourceUri: string | undefined;
-        let nativeSourceSizeBytes: number | undefined;
-        let fbLocalJobId: string | undefined;
-        let fbTitle: string | undefined;
-        const localCreatedAt = new Date().toISOString();
-
-        const emitLocalJob = (jobId: string, patch: Partial<VideoJob>) => {
-          const nextJob: VideoJob = {
-            id: jobId,
-            createdAt: localCreatedAt,
-            status: 'downloading',
-            progress: 4,
-            stepLabel: 'Menyiapkan video...',
-            config: localConfig,
-            segments: [],
-            ...patch,
-          };
-          setActiveJobId(jobId);
-          setJobs((prev) => {
-            const exists = prev.some((j) => j.id === jobId);
-            return exists ? prev.map((j) => (j.id === jobId ? nextJob : j)) : [nextJob, ...prev];
-          });
-        };
-
-        if (sourceType === 'facebook') {
-          const jobId = `local-${Date.now()}`;
-          fbLocalJobId = jobId;
-          emitLocalJob(jobId, {
-            status: 'downloading',
-            progress: 4,
-            stepLabel: 'Mengambil link video HD dari Facebook...',
-          });
-
-          try {
-            const effectiveBearer = currentLicenseToken || activeStudioBearer;
-            let probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+        try {
+          let currentLicenseToken = licenseToken;
+          if (currentLicenseToken) {
+            let consumeResp = await fetch(licenseUrl('/api/license/consume'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${effectiveBearer}`,
-                ...(currentLicenseToken ? { 'X-License-Token': currentLicenseToken } : {}),
-                ...(adminToken && !currentLicenseToken ? { 'X-Admin-Token': adminToken } : {}),
+                Authorization: `Bearer ${currentLicenseToken}`,
+                'X-License-Token': currentLicenseToken,
               },
-              body: JSON.stringify({ url: facebookUrl.trim() }),
             });
-            if (probeResp.status === 401 && currentLicenseToken) {
+            if (consumeResp.status === 401) {
               const renewed = await silentlyRenewLicenseToken();
               if (renewed) {
                 currentLicenseToken = renewed;
-                probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+                consumeResp = await fetch(licenseUrl('/api/license/consume'), {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${renewed}`,
                     'X-License-Token': renewed,
                   },
-                  body: JSON.stringify({ url: facebookUrl.trim() }),
                 });
               }
             }
-            if (probeResp.status === 401 && currentLicenseToken) {
-              const errData = await parseJsonSafe<{ error?: string }>(probeResp).catch(() => ({
-                error: undefined,
-              }));
-              clearLicenseAuth();
-              setSubmitError(errData.error || 'Sesi lisensi berakhir.');
-              return;
-            }
-            const probeData = await parseJsonSafe<{
-              title?: string;
-              thumbnailUrl?: string;
-              videoUrl?: string;
+            const consumeData = await parseJsonSafe<{
+              license?: ActiveLicenseSession;
               error?: string;
-            }>(probeResp);
-            if (!probeResp.ok || !probeData.videoUrl) {
-              const msg =
-                probeData.error || 'Stream video Facebook tidak ditemukan atau bersifat privat.';
-              emitLocalJob(jobId, {
-                status: 'error',
-                progress: 0,
-                stepLabel: 'Gagal mengambil tautan video Facebook',
-                errorMessage: msg,
-              });
-              setSubmitError(msg);
+            }>(consumeResp);
+            if (consumeResp.status === 401) {
+              clearLicenseAuth();
+              setSubmitError(consumeData.error || 'Sesi lisensi berakhir.');
               return;
             }
+            if (!consumeResp.ok) {
+              setSubmitError(consumeData.error || 'Gagal memverifikasi kuota lisensi.');
+              return;
+            }
+            if (consumeData.license && currentLicenseToken) {
+              persistLicenseAuth(currentLicenseToken, consumeData.license);
+            }
+          }
 
-            fbTitle = probeData.title || 'Video Facebook Reels';
-            setFbPreview({
-              title: fbTitle,
-              thumbnailUrl: probeData.thumbnailUrl,
-            });
-            writeStoredPendingFbJob({
-              jobId,
+          const localConfig = {
+            sourceType,
+            ...(sourceType === 'facebook' ? { facebookUrl: facebookUrl.trim() } : {}),
+            autoCut,
+            cutIntervalMinutes: cutIntervalSeconds / 60,
+            cutIntervalSeconds,
+            muteBacksound,
+            vocalMode,
+            watermarkEnabled,
+            watermarkText,
+            watermarkPosition,
+            watermarkOpacity,
+            hasCustomLogo: Boolean(watermarkLogoFile),
+            partTitleOverlayEnabled,
+            partTitleOverlayText: partTitleOverlayText.trim() || undefined,
+          };
+
+          let localVideoFile: File | null = videoFile;
+          let nativeSourceUri: string | undefined;
+          let nativeSourceSizeBytes: number | undefined;
+          let nativeCutAlreadyStarted = false;
+          let fbTitle: string | undefined;
+          const localCreatedAt = new Date().toISOString();
+
+          const emitLocalJob = (jobId: string, patch: Partial<VideoJob>) => {
+            const nextJob: VideoJob = {
+              id: jobId,
               createdAt: localCreatedAt,
-              fbTitle,
-              config: localConfig,
-            });
-            emitLocalJob(jobId, {
               status: 'downloading',
-              progress: 8,
-              stepLabel: 'Mengunduh video Facebook di latar belakang...',
-              metadata: {
-                title: fbTitle,
-                duration: 0,
-                width: 720,
-                height: 1280,
-                hasAudio: true,
-                audioChannels: 2,
-                estimatedSegments: 1,
-              },
+              progress: 4,
+              stepLabel: 'Menyiapkan video...',
+              config: localConfig,
+              segments: [],
+              ...patch,
+            };
+            setActiveJobId(jobId);
+            setJobs((prev) => {
+              const exists = prev.some((j) => j.id === jobId);
+              return exists ? prev.map((j) => (j.id === jobId ? nextJob : j)) : [nextJob, ...prev];
+            });
+          };
+
+          if (sourceType === 'facebook') {
+            emitLocalJob(localJobId, {
+              status: 'downloading',
+              progress: 4,
+              stepLabel: 'Mengambil link video HD dari Facebook...',
             });
 
-            const latestBearer = currentLicenseToken || activeStudioBearer;
-            const proxyBase = licenseUrl('/api/fb-proxy');
-            const sep = proxyBase.includes('?') ? '&' : '?';
-            const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(latestBearer)}`;
+            try {
+              const effectiveBearer = currentLicenseToken || activeStudioBearer;
+              let probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${effectiveBearer}`,
+                  ...(currentLicenseToken ? { 'X-License-Token': currentLicenseToken } : {}),
+                  ...(adminToken && !currentLicenseToken ? { 'X-Admin-Token': adminToken } : {}),
+                },
+                body: JSON.stringify({ url: facebookUrl.trim() }),
+              });
+              if (probeResp.status === 401 && currentLicenseToken) {
+                const renewed = await silentlyRenewLicenseToken();
+                if (renewed) {
+                  currentLicenseToken = renewed;
+                  probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${renewed}`,
+                      'X-License-Token': renewed,
+                    },
+                    body: JSON.stringify({ url: facebookUrl.trim() }),
+                  });
+                }
+              }
+              if (probeResp.status === 401 && currentLicenseToken) {
+                const errData = await parseJsonSafe<{ error?: string }>(probeResp).catch(() => ({
+                  error: undefined,
+                }));
+                clearLicenseAuth();
+                setSubmitError(errData.error || 'Sesi lisensi berakhir.');
+                return;
+              }
+              const probeData = await parseJsonSafe<{
+                title?: string;
+                thumbnailUrl?: string;
+                videoUrl?: string;
+                error?: string;
+              }>(probeResp);
+              if (!probeResp.ok || !probeData.videoUrl) {
+                const msg =
+                  probeData.error || 'Stream video Facebook tidak ditemukan atau bersifat privat.';
+                emitLocalJob(localJobId, {
+                  status: 'error',
+                  progress: 0,
+                  stepLabel: 'Gagal mengambil tautan video Facebook',
+                  errorMessage: msg,
+                });
+                setSubmitError(msg);
+                return;
+              }
 
-            const handleDlProgress = (loadedMb: number, pct: number, statusNote?: string) => {
-              const mappedProgress =
-                pct >= 0
-                  ? Math.min(28, 8 + Math.round((pct / 100) * 20))
-                  : Math.min(28, 8 + Math.round(20 * (1 - Math.exp(-loadedMb / 10))));
-              emitLocalJob(jobId, {
+              fbTitle = probeData.title || 'Video Facebook Reels';
+              setFbPreview({
+                title: fbTitle,
+                thumbnailUrl: probeData.thumbnailUrl,
+              });
+              writeStoredPendingFbJob({
+                jobId: localJobId,
+                createdAt: localCreatedAt,
+                fbTitle,
+                config: localConfig,
+              });
+              emitLocalJob(localJobId, {
                 status: 'downloading',
-                progress: mappedProgress,
-                stepLabel:
-                  statusNote ||
-                  (pct >= 0
-                    ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
-                    : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`),
+                progress: 8,
+                stepLabel: 'Mengunduh video Facebook di latar belakang...',
                 metadata: {
-                  title: fbTitle!,
+                  title: fbTitle,
                   duration: 0,
                   width: 720,
                   height: 1280,
@@ -1867,92 +2031,133 @@ export default function App() {
                   estimatedSegments: 1,
                 },
               });
-            };
 
-            const nativeDl = await fetchFacebookVideoNative({
-              jobId,
-              createdAt: localCreatedAt,
-              proxyUrl,
-              directUrl: probeData.videoUrl,
-              title: fbTitle,
-              token: latestBearer,
-              onProgress: handleDlProgress,
-            });
+              const latestBearer = currentLicenseToken || activeStudioBearer;
+              const proxyBase = licenseUrl('/api/fb-proxy');
+              const sep = proxyBase.includes('?') ? '&' : '?';
+              const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(latestBearer)}`;
 
-            if (nativeDl) {
-              nativeSourceUri = nativeDl.fileUri;
-              nativeSourceSizeBytes = nativeDl.totalBytes;
-              localVideoFile = null;
-            } else {
-              localVideoFile = await fetchFacebookVideoFile({
+              const handleDlProgress = (loadedMb: number, pct: number, statusNote?: string) => {
+                const mappedProgress =
+                  pct >= 0
+                    ? Math.min(28, 8 + Math.round((pct / 100) * 20))
+                    : Math.min(28, 8 + Math.round(20 * (1 - Math.exp(-loadedMb / 10))));
+                emitLocalJob(localJobId, {
+                  status: 'downloading',
+                  progress: mappedProgress,
+                  stepLabel:
+                    statusNote ||
+                    (pct >= 0
+                      ? `Mengunduh video Facebook (${pct}% · ${loadedMb.toFixed(1)} MB)...`
+                      : `Mengunduh video Facebook (${loadedMb.toFixed(1)} MB)...`),
+                  metadata: {
+                    title: fbTitle!,
+                    duration: 0,
+                    width: 720,
+                    height: 1280,
+                    hasAudio: true,
+                    audioChannels: 2,
+                    estimatedSegments: 1,
+                  },
+                });
+              };
+
+              const safeBaseFilename =
+                fbTitle.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) ||
+                'ReelsCutter_Video';
+              const nativeDl = await fetchFacebookVideoNative({
+                jobId: localJobId,
+                createdAt: localCreatedAt,
                 proxyUrl,
                 directUrl: probeData.videoUrl,
                 title: fbTitle,
                 token: latestBearer,
+                autoStartCut: true,
+                autoCut,
+                intervalSeconds: autoCut ? Math.max(5, cutIntervalSeconds || 900) : 9999999,
+                baseFilename: safeBaseFilename,
                 onProgress: handleDlProgress,
               });
+
+              if (nativeDl) {
+                nativeSourceUri = nativeDl.fileUri;
+                nativeSourceSizeBytes = nativeDl.totalBytes;
+                nativeCutAlreadyStarted = Boolean(nativeDl.cutAlreadyStarted);
+                localVideoFile = null;
+              } else {
+                localVideoFile = await fetchFacebookVideoFile({
+                  proxyUrl,
+                  directUrl: probeData.videoUrl,
+                  title: fbTitle,
+                  token: latestBearer,
+                  onProgress: handleDlProgress,
+                });
+              }
+            } catch (fbErr) {
+              writeStoredPendingFbJob(null);
+              const msg =
+                fbErr instanceof Error && fbErr.message
+                  ? fbErr.message
+                  : 'Gagal mengunduh video dari Facebook.';
+              emitLocalJob(localJobId, {
+                status: 'error',
+                progress: 0,
+                stepLabel: 'Gagal mengunduh video Facebook',
+                errorMessage: msg,
+              });
+              setSubmitError(msg);
+              return;
             }
-          } catch (fbErr) {
+          }
+
+          const audioCtxForJob = preUnlockedAudioCtx;
+          preUnlockedAudioCtx = null;
+          try {
+            const finishedJob = await runBrowserLocalVideoJob({
+              sourceType,
+              videoFile: localVideoFile,
+              nativeSourceUri,
+              nativeSourceSizeBytes,
+              nativeCutAlreadyStarted,
+              watermarkLogoFile,
+              config: localConfig,
+              existingJobId: localJobId,
+              sourceTitle: fbTitle,
+              audioContext: audioCtxForJob,
+              onJobUpdate: (updatedJob) => {
+                setActiveJobId(updatedJob.id);
+                setJobs((prev) => {
+                  const exists = prev.some((j) => j.id === updatedJob.id);
+                  return exists
+                    ? prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+                    : [updatedJob, ...prev];
+                });
+              },
+            });
+            writeStoredPendingFbJob(null);
+            if (finishedJob.segments.length > 0) {
+              setSelectedSegmentIndex(finishedJob.segments[0].index);
+            }
+          } catch (runErr) {
             writeStoredPendingFbJob(null);
             const msg =
-              fbErr instanceof Error && fbErr.message
-                ? fbErr.message
-                : 'Gagal mengunduh video dari Facebook.';
-            emitLocalJob(jobId, {
-              status: 'error',
-              progress: 0,
-              stepLabel: 'Gagal mengunduh video Facebook',
-              errorMessage: msg,
-            });
-            setSubmitError(msg);
-            return;
-          }
-        }
-
-        const audioCtxForJob = preUnlockedAudioCtx;
-        preUnlockedAudioCtx = null;
-        try {
-          const finishedJob = await runBrowserLocalVideoJob({
-            sourceType,
-            videoFile: localVideoFile,
-            nativeSourceUri,
-            nativeSourceSizeBytes,
-            watermarkLogoFile,
-            config: localConfig,
-            existingJobId: fbLocalJobId,
-            sourceTitle: fbTitle,
-            audioContext: audioCtxForJob,
-            onJobUpdate: (updatedJob) => {
-              setActiveJobId(updatedJob.id);
-              setJobs((prev) => {
-                const exists = prev.some((j) => j.id === updatedJob.id);
-                return exists
-                  ? prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
-                  : [updatedJob, ...prev];
-              });
-            },
-          });
-          writeStoredPendingFbJob(null);
-          if (finishedJob.segments.length > 0) {
-            setSelectedSegmentIndex(finishedJob.segments[0].index);
-          }
-        } catch (runErr) {
-          writeStoredPendingFbJob(null);
-          const msg =
-            runErr instanceof Error && runErr.message
-              ? runErr.message
-              : 'Pemrosesan video di perangkat gagal.';
-          if (fbLocalJobId) {
-            emitLocalJob(fbLocalJobId, {
+              runErr instanceof Error && runErr.message
+                ? runErr.message
+                : 'Pemrosesan video di perangkat gagal.';
+            emitLocalJob(localJobId, {
               status: 'error',
               progress: 0,
               stepLabel: 'Pemrosesan video gagal',
               errorMessage: msg,
             });
+            setSubmitError(msg);
           }
-          setSubmitError(msg);
+          return;
+        } finally {
+          await stopInitialKeepAlive();
+          reattachingJobIdsRef.current.delete(`dl:${localJobId}`);
+          reattachingJobIdsRef.current.delete(`cut:${localJobId}`);
         }
-        return;
       }
 
       const formData = new FormData();
@@ -2012,11 +2217,23 @@ export default function App() {
 
   const handleDeleteJob = async (jobId: string) => {
     if (!activeStudioBearer) return;
+    const clearUploadedMarksForJob = () => {
+      setUploadedSegmentsMap((prev) => {
+        const prefix = `${jobId}:`;
+        if (!Object.keys(prev).some((k) => k.startsWith(prefix))) return prev;
+        const next: Record<string, string> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(prefix)) next[k] = v;
+        }
+        return next;
+      });
+    };
     if (!hasVideoBackendServer() || jobId.startsWith('local-')) {
       if (isCapacitorNative() && MediaSave.cleanupCutJob) {
         void MediaSave.cleanupCutJob({ jobId }).catch(() => undefined);
       }
       setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      clearUploadedMarksForJob();
       if (activeJobId === jobId) {
         setActiveJobId(null);
         setSelectedSegmentIndex(null);
@@ -2029,6 +2246,7 @@ export default function App() {
         headers: { Authorization: `Bearer ${activeStudioBearer}` },
       });
       setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      clearUploadedMarksForJob();
       if (activeJobId === jobId) {
         setActiveJobId(null);
         setSelectedSegmentIndex(null);
@@ -2807,6 +3025,96 @@ export default function App() {
               )}
             </div>
 
+            {isCapacitorNative() && (
+              <div className="p-6 border-t border-slate-200 bg-slate-50/40">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Power className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <h3 className="font-display text-sm font-semibold text-slate-900">
+                        Mode Latar Belakang (Anti-Kill seperti Termux)
+                      </h3>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Pertahankan layanan latar belakang tetap aktif meski aplikasi diminimize,
+                      berpindah ke Facebook, atau layar HP dikunci.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={termuxBgPref}
+                    aria-label="Aktifkan Mode Latar Belakang seperti Termux"
+                    disabled={togglingBgMode}
+                    onClick={() => void handleToggleTermuxBgMode()}
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 ${
+                      termuxBgPref ? 'bg-emerald-600' : 'bg-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                        termuxBgPref ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="mt-3 pt-3 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                  <span
+                    className={`inline-flex items-center gap-1.5 font-medium ${
+                      bgStatus?.serviceRunning || termuxBgPref
+                        ? 'text-emerald-700'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {bgStatus?.serviceRunning || termuxBgPref ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span>
+                      {bgStatus?.serviceRunning
+                        ? 'Layanan Termux BG: Aktif di Notifikasi'
+                        : termuxBgPref
+                          ? 'Layanan Termux BG: Siap Berjalan'
+                          : 'Layanan Termux BG: Nonaktif'}
+                    </span>
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {bgStatus?.ignoringBatteryOptimizations ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                        <BatteryCharging className="w-3.5 h-3.5 shrink-0" />
+                        <span>Bebas Hemat Baterai: Aktif</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={requestingBattery}
+                        onClick={() => void handleRequestBatteryWhitelist()}
+                        className="px-2.5 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100/80 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <BatteryCharging className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {requestingBattery ? 'Membuka...' : 'Aktifkan Bebas Baterai'}
+                        </span>
+                      </button>
+                    )}
+
+                    {bgStatus && !bgStatus.notificationsGranted && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestBgNotifPermission()}
+                        className="px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100/80 cursor-pointer transition-colors"
+                      >
+                        Izinkan Notifikasi BG
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Submit Bar */}
             <div className="p-6 border-t border-slate-200 bg-slate-50/70">
               {submitError && (
@@ -2896,6 +3204,9 @@ export default function App() {
                             : 'Tanpa potong',
                           activeJob.config.muteBacksound ? 'Backsound dimute' : 'Audio asli',
                           activeJob.config.watermarkEnabled ? 'Watermark aktif' : 'Tanpa watermark',
+                          activeJob.segments.length > 0
+                            ? `${activeJob.segments.filter((s) => Boolean(uploadedSegmentsMap[`${activeJob.id}:${s.index}`])).length}/${activeJob.segments.length} diupload`
+                            : null,
                         ]
                           .filter(Boolean)
                           .join(' · ')
@@ -3149,7 +3460,13 @@ export default function App() {
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
                     {activeJob && activeJob.segments.length > 0
-                      ? `${activeJob.segments.length} bagian dihasilkan · Format MP4 (H.264 + AAC)`
+                      ? (() => {
+                          const totalSegs = activeJob.segments.length;
+                          const uploadedSegs = activeJob.segments.filter((s) =>
+                            Boolean(uploadedSegmentsMap[`${activeJob.id}:${s.index}`])
+                          ).length;
+                          return `${totalSegs} bagian · ${uploadedSegs} sudah upload · ${totalSegs - uploadedSegs} belum upload`;
+                        })()
                       : 'Potongan video otomatis per interval beserta judul SEO akan muncul di sini.'}
                   </p>
                 </div>
@@ -3177,6 +3494,53 @@ export default function App() {
                   )
                 )}
               </div>
+
+              {activeJob && activeJob.segments.length > 0 && (
+                <div className="px-6 py-2.5 border-b border-slate-200 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3">
+                  <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                    {(
+                      [
+                        {
+                          id: 'all',
+                          label: `Semua (${activeJob.segments.length})`,
+                        },
+                        {
+                          id: 'pending',
+                          label: `Belum Upload (${
+                            activeJob.segments.filter(
+                              (s) => !uploadedSegmentsMap[`${activeJob.id}:${s.index}`]
+                            ).length
+                          })`,
+                        },
+                        {
+                          id: 'uploaded',
+                          label: `Sudah Upload (${
+                            activeJob.segments.filter((s) =>
+                              Boolean(uploadedSegmentsMap[`${activeJob.id}:${s.index}`])
+                            ).length
+                          })`,
+                        },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setSegmentUploadFilter(tab.id)}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                          segmentUploadFilter === tab.id
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Bagian otomatis ditandai setelah klik Upload · dapat diubah manual
+                  </span>
+                </div>
+              )}
 
               {(downloadProgress || downloadError || downloadNotice) && (
                 <div
@@ -3367,6 +3731,9 @@ export default function App() {
                         href="https://www.facebook.com/reels/create/"
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={() =>
+                          toggleSegmentUploaded(uploadGuide.jobId, uploadGuide.partIndex, true)
+                        }
                         className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap inline-flex items-center gap-1.5"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -3405,129 +3772,205 @@ export default function App() {
                 </div>
               )}
 
-              {activeJob && activeJob.segments.length > 0 ? (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
-                        <th className="py-2.5 px-6">Bagian &amp; Judul Auto-SEO</th>
-                        <th className="py-2.5 px-4">Waktu</th>
-                        <th className="py-2.5 px-4 text-right">Ukuran</th>
-                        <th className="py-2.5 px-6 text-right">Aksi</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 text-sm">
-                      {activeJob.segments.map((seg) => {
-                        const isPlaying = activeSegment?.index === seg.index;
-                        const seo = buildSegmentSeoTitle({
-                          baseTitle: activeBaseSeoTitle,
-                          partIndex: seg.index,
-                          totalParts: activeJob.segments.length,
-                          style: seoStyle,
-                          hashtags: seoHashtags,
-                        });
-                        const segKey = `${activeJob.id}:${seg.index}`;
-                        const isCopied = copiedSegmentKey === segKey;
+              {activeJob && activeJob.segments.length > 0 ? (() => {
+                const filteredSegments = activeJob.segments.filter((seg) => {
+                  const isUp = Boolean(uploadedSegmentsMap[`${activeJob.id}:${seg.index}`]);
+                  if (segmentUploadFilter === 'uploaded') return isUp;
+                  if (segmentUploadFilter === 'pending') return !isUp;
+                  return true;
+                });
 
-                        return (
-                          <tr
-                            key={seg.index}
-                            className={`transition-colors ${
-                              isPlaying ? 'bg-blue-50/60' : 'hover:bg-slate-50'
-                            }`}
-                          >
-                            <td className="py-3.5 px-6 max-w-sm">
-                              <div className="font-medium text-slate-900 leading-snug">
-                                {seo.title}
-                              </div>
-                              <div className="text-[11px] text-slate-500 mt-1 truncate">
-                                <span className="font-mono text-slate-600">{seo.filename}</span>
-                                {' · '}
-                                <span>{seo.hashtags}</span>
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                              <div>
-                                {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
-                              </div>
-                              <div className="text-[11px] text-slate-400 mt-0.5">
-                                {formatDuration(seg.duration)}
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
-                              {formatBytes(seg.sizeBytes)}
-                            </td>
-                            <td className="py-3.5 px-6 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setVideoPlaybackError(null);
-                                    setSelectedSegmentIndex(seg.index);
-                                  }}
-                                  title="Putar pratinjau segmen"
-                                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors inline-flex items-center gap-1 cursor-pointer ${
-                                    isPlaying
-                                      ? 'bg-blue-600 border-blue-600 text-white'
-                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                                  }`}
-                                >
-                                  <Play className="w-3 h-3" />
-                                  <span>Putar</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
-                                  title="Salin judul SEO dan hashtag"
-                                  className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  {isCopied ? (
-                                    <>
-                                      <Check className="w-3 h-3 text-emerald-600" />
-                                      <span className="text-emerald-700">Tersalin</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Copy className="w-3 h-3" />
-                                      <span>Judul</span>
-                                    </>
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={Boolean(downloadProgress)}
-                                  onClick={() =>
-                                    void handleDownloadSegment(seg, seo.filename, segKey)
-                                  }
-                                  title="Unduh MP4 utuh (verifikasi byte-per-byte) ke Galeri/Download"
-                                  className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <Download className="w-3 h-3" />
-                                  <span>
-                                    {downloadProgress?.key === segKey
-                                      ? `${downloadProgress.pct}%`
-                                      : 'MP4'}
+                if (filteredSegments.length === 0) {
+                  return (
+                    <div className="px-6 py-10 text-center">
+                      <p className="text-sm font-medium text-slate-700">
+                        {segmentUploadFilter === 'pending'
+                          ? 'Semua bagian pada video ini sudah ditandai Sudah Upload.'
+                          : 'Belum ada bagian yang ditandai Sudah Upload.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSegmentUploadFilter('all')}
+                        className="mt-3 px-3.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer"
+                      >
+                        Tampilkan Semua Bagian ({activeJob.segments.length})
+                      </button>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                          <th className="py-2.5 px-6">Bagian &amp; Judul Auto-SEO</th>
+                          <th className="py-2.5 px-4">Waktu</th>
+                          <th className="py-2.5 px-4 text-right">Ukuran</th>
+                          <th className="py-2.5 px-4">Status Upload</th>
+                          <th className="py-2.5 px-6 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 text-sm">
+                        {filteredSegments.map((seg) => {
+                          const isPlaying = activeSegment?.index === seg.index;
+                          const seo = buildSegmentSeoTitle({
+                            baseTitle: activeBaseSeoTitle,
+                            partIndex: seg.index,
+                            totalParts: activeJob.segments.length,
+                            style: seoStyle,
+                            hashtags: seoHashtags,
+                          });
+                          const segKey = `${activeJob.id}:${seg.index}`;
+                          const isCopied = copiedSegmentKey === segKey;
+                          const uploadedAtIso = uploadedSegmentsMap[segKey];
+                          const isUploaded = Boolean(uploadedAtIso);
+
+                          return (
+                            <tr
+                              key={seg.index}
+                              className={`transition-colors ${
+                                isPlaying
+                                  ? 'bg-blue-50/60'
+                                  : isUploaded
+                                    ? 'bg-emerald-50/45 hover:bg-emerald-50/75'
+                                    : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <td className="py-3.5 px-6 max-w-sm">
+                                <div className="font-medium text-slate-900 leading-snug">
+                                  {seo.title}
+                                </div>
+                                <div className="text-[11px] text-slate-500 mt-1 truncate">
+                                  <span className="font-mono text-slate-600">{seo.filename}</span>
+                                  {' · '}
+                                  <span>{seo.hashtags}</span>
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                                <div>
+                                  {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  {formatDuration(seg.duration)}
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                                {formatBytes(seg.sizeBytes)}
+                              </td>
+                              <td className="py-3.5 px-4 whitespace-nowrap">
+                                <div className="flex flex-col items-start gap-1">
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                                      isUploaded ? 'text-emerald-700' : 'text-slate-600'
+                                    }`}
+                                  >
+                                    {isUploaded ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    ) : (
+                                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                    )}
+                                    <span>
+                                      {isUploaded ? 'Sudah Upload' : 'Belum Upload'}
+                                    </span>
                                   </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={Boolean(downloadProgress)}
-                                  onClick={() => void handleUploadToFbReels(seg, seo)}
-                                  title="Kirim langsung video & judul SEO ke postingan Facebook Reels"
-                                  className="px-2.5 py-1.5 text-xs font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <ExternalLink className="w-3 h-3" />
-                                  <span>Upload</span>
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
+                                  <div className="flex items-center gap-2 text-[11px] tabular-nums">
+                                    {isUploaded && uploadedAtIso && (
+                                      <span className="text-slate-500">
+                                        {new Date(uploadedAtIso).toLocaleTimeString('id-ID', {
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        })}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        toggleSegmentUploaded(activeJob.id, seg.index, !isUploaded)
+                                      }
+                                      className="text-blue-600 hover:underline font-medium cursor-pointer"
+                                    >
+                                      {isUploaded ? 'Batalkan' : 'Tandai Sudah'}
+                                    </button>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-6 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setVideoPlaybackError(null);
+                                      setSelectedSegmentIndex(seg.index);
+                                    }}
+                                    title="Putar pratinjau segmen"
+                                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                                      isPlaying
+                                        ? 'bg-blue-600 border-blue-600 text-white'
+                                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    <Play className="w-3 h-3" />
+                                    <span>Putar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
+                                    title="Salin judul SEO dan hashtag"
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {isCopied ? (
+                                      <>
+                                        <Check className="w-3 h-3 text-emerald-600" />
+                                        <span className="text-emerald-700">Tersalin</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3 h-3" />
+                                        <span>Judul</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadProgress)}
+                                    onClick={() =>
+                                      void handleDownloadSegment(seg, seo.filename, segKey)
+                                    }
+                                    title="Unduh MP4 utuh (verifikasi byte-per-byte) ke Galeri/Download"
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>
+                                      {downloadProgress?.key === segKey
+                                        ? `${downloadProgress.pct}%`
+                                        : 'MP4'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadProgress)}
+                                    onClick={() => void handleUploadToFbReels(seg, seo)}
+                                    title="Kirim langsung video & judul SEO ke postingan Facebook Reels"
+                                    className={`px-2.5 py-1.5 text-xs font-semibold rounded-md disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                                      isUploaded
+                                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100'
+                                        : 'bg-blue-600 text-white hover:bg-blue-700'
+                                    }`}
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>{isUploaded ? 'Upload Ulang' : 'Upload'}</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })() : (
                 <div className="px-6 py-10 text-center">
                   <p className="text-sm font-medium text-slate-700">
                     Belum ada segmen video yang diproses
@@ -3614,8 +4057,26 @@ export default function App() {
                           job.config.watermarkEnabled ? 'Watermark' : 'Polos',
                         ].join(' · ')}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
-                        {job.segments.length}
+                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                        <div>{job.segments.length}</div>
+                        {job.segments.length > 0 && (() => {
+                          const upCount = job.segments.filter((s) =>
+                            Boolean(uploadedSegmentsMap[`${job.id}:${s.index}`])
+                          ).length;
+                          return (
+                            <div
+                              className={`text-[11px] font-sans mt-0.5 ${
+                                upCount === job.segments.length
+                                  ? 'text-emerald-700 font-medium'
+                                  : upCount > 0
+                                    ? 'text-blue-700'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {upCount}/{job.segments.length} upload
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap text-xs font-medium">
                         {job.status === 'completed' ? (

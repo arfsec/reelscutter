@@ -38,7 +38,15 @@ export interface NativeDownloadProgressResponse {
   totalBytes: number;
   stepLabel: string;
   fileUri?: string;
+  cutAlreadyStarted?: boolean;
   error?: string;
+}
+
+export interface NativeBackgroundStatus {
+  daemonEnabled: boolean;
+  serviceRunning: boolean;
+  ignoringBatteryOptimizations: boolean;
+  notificationsGranted: boolean;
 }
 
 interface CapacitorMediaSaveCutPlugin {
@@ -66,6 +74,10 @@ interface CapacitorMediaSaveCutPlugin {
     token?: string;
     title?: string;
     createdAt?: string;
+    autoStartCut?: boolean;
+    autoCut?: boolean;
+    intervalSeconds?: number;
+    baseFilename?: string;
   }) => Promise<{ started: boolean; jobId: string }>;
   getFbDownloadProgress: (opts: { jobId: string }) => Promise<NativeDownloadProgressResponse>;
   cleanupDownloadJob: (opts: { jobId: string }) => Promise<{ cleaned: boolean }>;
@@ -73,6 +85,15 @@ interface CapacitorMediaSaveCutPlugin {
     downloads: NativeDownloadProgressResponse[];
     cuts: NativeCutProgressResponse[];
   }>;
+  getBackgroundStatus?: () => Promise<NativeBackgroundStatus>;
+  setPersistentBackgroundMode?: (opts: {
+    enabled: boolean;
+  }) => Promise<{ daemonEnabled: boolean; serviceRunning: boolean }>;
+  requestIgnoreBatteryOptimizations?: () => Promise<{
+    alreadyIgnored: boolean;
+    requested: boolean;
+  }>;
+  requestNotificationPermission?: () => Promise<{ requested: boolean }>;
   startBackgroundKeepAlive: (opts: {
     title?: string;
     text?: string;
@@ -233,7 +254,7 @@ async function stageInputBlobToNativeCache(
   cachePath: string,
   onProgress: (pct: number, writtenMb: number, totalMb: number) => void
 ): Promise<string> {
-  const CHUNK_SIZE = 4 * 1024 * 1024;
+  const CHUNK_SIZE = 2 * 1024 * 1024;
   const totalBytes = Math.max(1, blob.size);
   const totalMb = totalBytes / (1024 * 1024);
   let offset = 0;
@@ -586,6 +607,55 @@ export async function startNativeBackgroundKeepAlive(
   }
 }
 
+export async function getNativeBackgroundStatus(): Promise<NativeBackgroundStatus | null> {
+  if (!isCapacitorNative() || !MediaSaveCut.getBackgroundStatus) {
+    return null;
+  }
+  try {
+    return await MediaSaveCut.getBackgroundStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function setNativePersistentBackgroundMode(
+  enabled: boolean
+): Promise<{ daemonEnabled: boolean; serviceRunning: boolean } | null> {
+  if (!isCapacitorNative() || !MediaSaveCut.setPersistentBackgroundMode) {
+    return null;
+  }
+  try {
+    return await MediaSaveCut.setPersistentBackgroundMode({ enabled });
+  } catch {
+    return null;
+  }
+}
+
+export async function requestNativeIgnoreBatteryOptimizations(): Promise<{
+  alreadyIgnored: boolean;
+  requested: boolean;
+} | null> {
+  if (!isCapacitorNative() || !MediaSaveCut.requestIgnoreBatteryOptimizations) {
+    return null;
+  }
+  try {
+    return await MediaSaveCut.requestIgnoreBatteryOptimizations();
+  } catch {
+    return null;
+  }
+}
+
+export async function requestNativeNotificationPermission(): Promise<void> {
+  if (!isCapacitorNative() || !MediaSaveCut.requestNotificationPermission) {
+    return;
+  }
+  try {
+    await MediaSaveCut.requestNotificationPermission();
+  } catch {
+    // ignore
+  }
+}
+
 export async function listNativeBackgroundJobs(): Promise<{
   downloads: NativeDownloadProgressResponse[];
   cuts: NativeCutProgressResponse[];
@@ -636,7 +706,7 @@ export function mapNativeCutSegments(
 export async function pollNativeFbDownloadUntilDone(params: {
   jobId: string;
   onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
-}): Promise<{ fileUri: string; totalBytes: number }> {
+}): Promise<{ fileUri: string; totalBytes: number; cutAlreadyStarted?: boolean }> {
   while (true) {
     await new Promise<void>((r) => window.setTimeout(r, 450));
     const st = await MediaSaveCut.getFbDownloadProgress({ jobId: params.jobId });
@@ -645,10 +715,18 @@ export async function pollNativeFbDownloadUntilDone(params: {
     if (st.status === 'error') {
       throw new Error(st.error || 'Gagal mengunduh video dari Facebook.');
     }
+    if (st.cutAlreadyStarted) {
+      return {
+        fileUri: st.fileUri || '',
+        totalBytes: st.totalBytes || st.loadedBytes || 0,
+        cutAlreadyStarted: true,
+      };
+    }
     if (st.status === 'completed' && st.fileUri) {
       return {
         fileUri: st.fileUri,
         totalBytes: st.totalBytes || st.loadedBytes || 0,
+        cutAlreadyStarted: false,
       };
     }
   }
@@ -661,8 +739,12 @@ export async function fetchFacebookVideoNative(params: {
   directUrl?: string;
   title: string;
   token: string;
+  autoStartCut?: boolean;
+  autoCut?: boolean;
+  intervalSeconds?: number;
+  baseFilename?: string;
   onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
-}): Promise<{ fileUri: string; totalBytes: number } | null> {
+}): Promise<{ fileUri: string; totalBytes: number; cutAlreadyStarted?: boolean } | null> {
   if (!isCapacitorNative()) return null;
   try {
     await MediaSaveCut.startFbDownloadJob({
@@ -672,6 +754,10 @@ export async function fetchFacebookVideoNative(params: {
       token: params.token,
       title: params.title,
       createdAt: params.createdAt,
+      autoStartCut: params.autoStartCut,
+      autoCut: params.autoCut,
+      intervalSeconds: params.intervalSeconds,
+      baseFilename: params.baseFilename,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err || '');
@@ -948,6 +1034,7 @@ export async function runBrowserLocalVideoJob(params: {
   videoFile: File | null;
   nativeSourceUri?: string;
   nativeSourceSizeBytes?: number;
+  nativeCutAlreadyStarted?: boolean;
   watermarkLogoFile: File | null;
   config: PipelineConfig;
   existingJobId?: string;
@@ -981,6 +1068,21 @@ export async function runBrowserLocalVideoJob(params: {
   const intervalSecondsForCut = params.config.autoCut
     ? Math.max(5, params.config.cutIntervalSeconds || 900)
     : 9999999;
+
+  // Seamless native background handoff when Facebook download auto-chained into native cut
+  if (params.nativeCutAlreadyStarted && isCapacitorNative()) {
+    try {
+      return await pollNativeCutJobUntilDone({
+        jobId,
+        createdAt,
+        sourceTitle,
+        config: params.config,
+        onJobUpdate: params.onJobUpdate,
+      });
+    } finally {
+      await MediaSaveCut.cleanupDownloadJob({ jobId }).catch(() => undefined);
+    }
+  }
 
   // Zero-copy native cut path for native Android downloaded Facebook files
   if (params.nativeSourceUri && isCapacitorNative()) {

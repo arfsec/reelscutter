@@ -72,6 +72,8 @@ import {
   listNativeBackgroundJobs,
   mapNativeCutSegments,
   NativeBackgroundStatus,
+  NativePickedVideoFile,
+  pickNativeVideoFile,
   pollNativeCutJobUntilDone,
   pollNativeFbDownloadUntilDone,
   requestNativeIgnoreBatteryOptimizations,
@@ -180,12 +182,13 @@ function readStoredLocalJobs(): VideoJob[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as VideoJob[];
     if (!Array.isArray(parsed)) return [];
+    const nativeRuntime = isCapacitorNative();
     return parsed
       .map((job) => {
         const rehydratedSegments = (job.segments || [])
           .filter((s) => Boolean(s.nativeUri) || (s.streamUrl && !s.streamUrl.startsWith('blob:')))
           .map((s) =>
-            s.nativeUri && isCapacitorNative()
+            s.nativeUri && nativeRuntime
               ? {
                   ...s,
                   streamUrl: Capacitor.convertFileSrc(s.nativeUri),
@@ -195,6 +198,22 @@ function readStoredLocalJobs(): VideoJob[] {
           );
         if (job.status === 'completed' && rehydratedSegments.length === 0) {
           return null;
+        }
+        const wasRunning =
+          job.status === 'queued' ||
+          job.status === 'downloading' ||
+          job.status === 'analyzing' ||
+          job.status === 'processing';
+        if (wasRunning && !nativeRuntime) {
+          return {
+            ...job,
+            status: 'error' as const,
+            progress: 0,
+            stepLabel: 'Proses terhenti sebelumnya',
+            errorMessage:
+              'Halaman browser ditutup atau dimuat ulang sebelum pemrosesan selesai. Klik Proses Ulang untuk mengulangi.',
+            segments: rehydratedSegments,
+          };
         }
         return {
           ...job,
@@ -394,6 +413,8 @@ export default function App() {
   const [probeError, setProbeError] = useState<string | null>(null);
 
   const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [nativePickedVideo, setNativePickedVideo] = useState<NativePickedVideoFile | null>(null);
+  const [pickingNativeVideo, setPickingNativeVideo] = useState(false);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Pipeline options
@@ -1384,16 +1405,19 @@ export default function App() {
           deviceLabel: identity.deviceLabel,
         }),
       });
-      const reData = await parseJsonSafe<{
-        token?: string;
-        license?: ActiveLicenseSession;
-      }>(reAuth);
-      if (reAuth.ok && reData.token && reData.license) {
-        persistLicenseAuth(reData.token, reData.license);
-        return reData.token;
-      }
-      if (reAuth.status === 401 || reAuth.status === 403 || reAuth.status === 404) {
-        clearLicenseAuth();
+      const ct = (reAuth.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/json')) {
+        const reData = await parseJsonSafe<{
+          token?: string;
+          license?: ActiveLicenseSession;
+        }>(reAuth);
+        if (reAuth.ok && reData.token && reData.license) {
+          persistLicenseAuth(reData.token, reData.license);
+          return reData.token;
+        }
+        if (reAuth.status === 401 || reAuth.status === 403 || reAuth.status === 404) {
+          clearLicenseAuth();
+        }
       }
       return null;
     } catch {
@@ -1416,7 +1440,10 @@ export default function App() {
         return;
       }
       if (resp.status === 403) {
-        clearLicenseAuth();
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          clearLicenseAuth();
+        }
         return;
       }
       if (resp.ok) {
@@ -1494,33 +1521,67 @@ export default function App() {
     });
   }, []);
 
+  const fallbackConfigRef = useRef<PipelineConfig>({
+    sourceType,
+    autoCut,
+    cutIntervalMinutes: cutIntervalSeconds / 60,
+    cutIntervalSeconds,
+    muteBacksound,
+    vocalMode,
+    watermarkEnabled,
+    watermarkText,
+    watermarkPosition,
+    watermarkOpacity,
+    hasCustomLogo: false,
+    partTitleOverlayEnabled,
+    partTitleOverlayText: partTitleOverlayText.trim() || undefined,
+  });
+
+  useEffect(() => {
+    fallbackConfigRef.current = {
+      sourceType,
+      autoCut,
+      cutIntervalMinutes: cutIntervalSeconds / 60,
+      cutIntervalSeconds,
+      muteBacksound,
+      vocalMode,
+      watermarkEnabled,
+      watermarkText,
+      watermarkPosition,
+      watermarkOpacity,
+      hasCustomLogo: false,
+      partTitleOverlayEnabled,
+      partTitleOverlayText: partTitleOverlayText.trim() || undefined,
+    };
+  }, [
+    sourceType,
+    autoCut,
+    cutIntervalSeconds,
+    muteBacksound,
+    vocalMode,
+    watermarkEnabled,
+    watermarkText,
+    watermarkPosition,
+    watermarkOpacity,
+    partTitleOverlayEnabled,
+    partTitleOverlayText,
+  ]);
+
   // Re-attach cleanly to Android ForegroundService background jobs after minimize/exit/reopen
   const syncNativeBackgroundJobs = useCallback(async () => {
     if (!isCapacitorNative() || !activeStudioBearer) return;
     try {
       const nativeState = await listNativeBackgroundJobs();
       const pendingFb = readStoredPendingFbJob();
-      const fallbackConfig: PipelineConfig = pendingFb?.config || {
-        sourceType,
-        autoCut,
-        cutIntervalMinutes: cutIntervalSeconds / 60,
-        cutIntervalSeconds,
-        muteBacksound,
-        vocalMode,
-        watermarkEnabled,
-        watermarkText,
-        watermarkPosition,
-        watermarkOpacity,
-        hasCustomLogo: false,
-        partTitleOverlayEnabled,
-        partTitleOverlayText: partTitleOverlayText.trim() || undefined,
-      };
+      const fallbackConfig = fallbackConfigRef.current;
 
       const activeCutIds = new Set<string>();
+      const liveNativeIds = new Set<string>();
       for (const cut of nativeState.cuts || []) {
         const jId = cut.jobId || '';
         if (!jId) continue;
         activeCutIds.add(jId);
+        liveNativeIds.add(jId);
         const segs = mapNativeCutSegments(cut.segments);
         const cfg = pendingFb?.jobId === jId ? pendingFb.config : fallbackConfig;
         const jobTitle = cut.title || pendingFb?.fbTitle || 'Video ReelsCutter';
@@ -1619,6 +1680,7 @@ export default function App() {
 
       for (const dl of nativeState.downloads || []) {
         const jId = dl.jobId || '';
+        if (jId) liveNativeIds.add(jId);
         if (
           !jId ||
           dl.cutAlreadyStarted ||
@@ -1725,24 +1787,41 @@ export default function App() {
           }
         })();
       }
+
+      // Recover any orphaned running local jobs if OS restarted process before completing
+      setJobs((prev) => {
+        let changed = false;
+        const next = prev.map((j) => {
+          const isRunningStatus =
+            j.status === 'queued' ||
+            j.status === 'downloading' ||
+            j.status === 'analyzing' ||
+            j.status === 'processing';
+          if (
+            j.id.startsWith('local-') &&
+            isRunningStatus &&
+            !liveNativeIds.has(j.id) &&
+            !reattachingJobIdsRef.current.has(`dl:${j.id}`) &&
+            !reattachingJobIdsRef.current.has(`cut:${j.id}`)
+          ) {
+            changed = true;
+            return {
+              ...j,
+              status: 'error' as const,
+              progress: 0,
+              stepLabel: 'Proses latar belakang terhenti sebelumnya',
+              errorMessage:
+                'Sistem HP sempat menghentikan aplikasi sebelum proses selesai. Klik Proses Ulang untuk memulai kembali.',
+            };
+          }
+          return j;
+        });
+        return changed ? next : prev;
+      });
     } catch {
       // ignore on older APK without native background query
     }
-  }, [
-    activeStudioBearer,
-    autoCut,
-    cutIntervalSeconds,
-    muteBacksound,
-    partTitleOverlayEnabled,
-    partTitleOverlayText,
-    sourceType,
-    upsertLocalJobState,
-    vocalMode,
-    watermarkEnabled,
-    watermarkOpacity,
-    watermarkPosition,
-    watermarkText,
-  ]);
+  }, [activeStudioBearer, upsertLocalJobState]);
 
   useEffect(() => {
     if (!activeStudioBearer || !isCapacitorNative()) return;
@@ -1877,6 +1956,33 @@ export default function App() {
     }
   };
 
+  const handlePickLocalVideo = useCallback(async () => {
+    setSubmitError(null);
+    if (isCapacitorNative()) {
+      setPickingNativeVideo(true);
+      try {
+        const picked = await pickNativeVideoFile();
+        if (picked.supported) {
+          if (!picked.cancelled) {
+            setNativePickedVideo(picked.file);
+            setVideoFile(null);
+          }
+          return;
+        }
+      } catch (err) {
+        setSubmitError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Gagal memilih file video dari perangkat.'
+        );
+        return;
+      } finally {
+        setPickingNativeVideo(false);
+      }
+    }
+    videoInputRef.current?.click();
+  }, []);
+
   const handleStartJob = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeStudioBearer) return;
@@ -1886,7 +1992,7 @@ export default function App() {
       setSubmitError('Masukkan tautan video Reels Facebook terlebih dahulu.');
       return;
     }
-    if (sourceType === 'upload' && !videoFile) {
+    if (sourceType === 'upload' && !videoFile && !nativePickedVideo) {
       setSubmitError('Pilih file video MP4/MOV/WebM dari perangkat Anda.');
       return;
     }
@@ -1925,12 +2031,12 @@ export default function App() {
         try {
           const fetchWithBgRetry = async (url: string, init: RequestInit): Promise<Response> => {
             let lastErr: unknown;
-            for (let attempt = 0; attempt < 4; attempt++) {
+            for (let attempt = 0; attempt < 6; attempt++) {
               try {
                 return await fetch(url, init);
               } catch (err) {
                 lastErr = err;
-                await new Promise<void>((r) => window.setTimeout(r, 900));
+                await new Promise<void>((r) => window.setTimeout(r, Math.min(3500, 700 * (attempt + 1))));
               }
             }
             throw lastErr;
@@ -1996,10 +2102,15 @@ export default function App() {
           };
 
           let localVideoFile: File | null = videoFile;
-          let nativeSourceUri: string | undefined;
-          let nativeSourceSizeBytes: number | undefined;
+          let nativeSourceUri: string | undefined =
+            sourceType === 'upload' && nativePickedVideo ? nativePickedVideo.uri : undefined;
+          let nativeSourceSizeBytes: number | undefined =
+            sourceType === 'upload' && nativePickedVideo ? nativePickedVideo.sizeBytes : undefined;
           let nativeCutAlreadyStarted = false;
-          let fbTitle: string | undefined;
+          let fbTitle: string | undefined =
+            sourceType === 'upload' && nativePickedVideo
+              ? nativePickedVideo.name.replace(/\.[^.]+$/, '') || 'Video_Lokal'
+              : undefined;
           const localCreatedAt = new Date().toISOString();
 
           const emitLocalJob = (jobId: string, patch: Partial<VideoJob>) => {
@@ -2029,63 +2140,83 @@ export default function App() {
 
             try {
               const effectiveBearer = currentLicenseToken || activeStudioBearer;
-              let probeResp = await fetchWithBgRetry(licenseUrl('/api/probe-facebook'), {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${effectiveBearer}`,
-                  ...(currentLicenseToken ? { 'X-License-Token': currentLicenseToken } : {}),
-                  ...(adminToken && !currentLicenseToken ? { 'X-Admin-Token': adminToken } : {}),
-                },
-                body: JSON.stringify({ url: facebookUrl.trim() }),
-              });
-              if (probeResp.status === 401 && currentLicenseToken) {
-                const renewed = await silentlyRenewLicenseToken();
-                if (renewed) {
-                  currentLicenseToken = renewed;
-                  probeResp = await fetchWithBgRetry(licenseUrl('/api/probe-facebook'), {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${renewed}`,
-                      'X-License-Token': renewed,
-                    },
-                    body: JSON.stringify({ url: facebookUrl.trim() }),
-                  });
-                }
-              }
-              if (probeResp.status === 401 && currentLicenseToken) {
-                const errData = await parseJsonSafe<{ error?: string }>(probeResp).catch(() => ({
-                  error: undefined,
-                }));
-                clearLicenseAuth();
-                setSubmitError(errData.error || 'Sesi lisensi berakhir.');
-                return;
-              }
-              const probeData = await parseJsonSafe<{
+              const probeEndpoint = licenseUrl('/api/probe-facebook');
+              const proxyBase = licenseUrl('/api/fb-proxy');
+              let probeData: {
                 title?: string;
                 thumbnailUrl?: string;
                 videoUrl?: string;
                 error?: string;
-              }>(probeResp);
-              if (!probeResp.ok || !probeData.videoUrl) {
-                const msg =
-                  probeData.error || 'Stream video Facebook tidak ditemukan atau bersifat privat.';
-                emitLocalJob(localJobId, {
-                  status: 'error',
-                  progress: 0,
-                  stepLabel: 'Gagal mengambil tautan video Facebook',
-                  errorMessage: msg,
+              } = {};
+              let nativeAlreadyProbing = false;
+
+              try {
+                let probeResp = await fetchWithBgRetry(probeEndpoint, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${effectiveBearer}`,
+                    ...(currentLicenseToken ? { 'X-License-Token': currentLicenseToken } : {}),
+                    ...(adminToken && !currentLicenseToken ? { 'X-Admin-Token': adminToken } : {}),
+                  },
+                  body: JSON.stringify({ url: facebookUrl.trim() }),
                 });
-                setSubmitError(msg);
-                return;
+                if (probeResp.status === 401 && currentLicenseToken) {
+                  const renewed = await silentlyRenewLicenseToken();
+                  if (renewed) {
+                    currentLicenseToken = renewed;
+                    probeResp = await fetchWithBgRetry(probeEndpoint, {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${renewed}`,
+                        'X-License-Token': renewed,
+                      },
+                      body: JSON.stringify({ url: facebookUrl.trim() }),
+                    });
+                  }
+                }
+                if (probeResp.status === 401 && currentLicenseToken) {
+                  const errData = await parseJsonSafe<{ error?: string }>(probeResp).catch(() => ({
+                    error: undefined,
+                  }));
+                  clearLicenseAuth();
+                  setSubmitError(errData.error || 'Sesi lisensi berakhir.');
+                  return;
+                }
+                probeData = await parseJsonSafe<{
+                  title?: string;
+                  thumbnailUrl?: string;
+                  videoUrl?: string;
+                  error?: string;
+                }>(probeResp);
+                if (!probeResp.ok || !probeData.videoUrl) {
+                  const msg =
+                    probeData.error || 'Stream video Facebook tidak ditemukan atau bersifat privat.';
+                  emitLocalJob(localJobId, {
+                    status: 'error',
+                    progress: 0,
+                    stepLabel: 'Gagal mengambil tautan video Facebook',
+                    errorMessage: msg,
+                  });
+                  setSubmitError(msg);
+                  return;
+                }
+              } catch (probeNetErr) {
+                if (isCapacitorNative()) {
+                  nativeAlreadyProbing = true;
+                } else {
+                  throw probeNetErr;
+                }
               }
 
-              fbTitle = probeData.title || 'Video Facebook Reels';
-              setFbPreview({
-                title: fbTitle,
-                thumbnailUrl: probeData.thumbnailUrl,
-              });
+              fbTitle = probeData.title || fbPreview?.title || 'Video Facebook Reels';
+              if (probeData.title || probeData.thumbnailUrl) {
+                setFbPreview({
+                  title: fbTitle,
+                  thumbnailUrl: probeData.thumbnailUrl,
+                });
+              }
               writeStoredPendingFbJob({
                 jobId: localJobId,
                 createdAt: localCreatedAt,
@@ -2095,7 +2226,9 @@ export default function App() {
               emitLocalJob(localJobId, {
                 status: 'downloading',
                 progress: 8,
-                stepLabel: 'Mengunduh video Facebook di latar belakang...',
+                stepLabel: nativeAlreadyProbing
+                  ? 'Mengambil tautan & mengunduh di latar belakang...'
+                  : 'Mengunduh video Facebook di latar belakang...',
                 metadata: {
                   title: fbTitle,
                   duration: 0,
@@ -2108,9 +2241,10 @@ export default function App() {
               });
 
               const latestBearer = currentLicenseToken || activeStudioBearer;
-              const proxyBase = licenseUrl('/api/fb-proxy');
               const sep = proxyBase.includes('?') ? '&' : '?';
-              const proxyUrl = `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(latestBearer)}`;
+              const proxyUrl = probeData.videoUrl
+                ? `${proxyBase}${sep}url=${encodeURIComponent(probeData.videoUrl)}&token=${encodeURIComponent(latestBearer)}`
+                : '';
 
               const handleDlProgress = (loadedMb: number, pct: number, statusNote?: string) => {
                 const mappedProgress =
@@ -2144,7 +2278,10 @@ export default function App() {
                 jobId: localJobId,
                 createdAt: localCreatedAt,
                 proxyUrl,
-                directUrl: probeData.videoUrl,
+                directUrl: probeData.videoUrl || '',
+                proxyBaseUrl: proxyBase,
+                probeEndpoint,
+                facebookUrl: facebookUrl.trim(),
                 title: fbTitle,
                 token: latestBearer,
                 autoStartCut: true,
@@ -2353,8 +2490,15 @@ export default function App() {
         }
       }
 
-      let removedWholeJob = false;
-      let nextPlayIndex: number | null = null;
+      const targetJob = jobs.find((j) => j.id === jobId);
+      const remainingSegs = targetJob ? targetJob.segments.filter((s) => s.index !== seg.index) : [];
+      const removedWholeJob = Boolean(targetJob && remainingSegs.length === 0);
+      const nextPlayIndex: number | null = remainingSegs[0]?.index ?? null;
+
+      if (removedWholeJob && isCapacitorNative() && MediaSave.cleanupCutJob && jobId.startsWith('local-')) {
+        void MediaSave.cleanupCutJob({ jobId }).catch(() => undefined);
+      }
+
       setJobs((prev) => {
         const nextJobs: VideoJob[] = [];
         for (const j of prev) {
@@ -2364,13 +2508,8 @@ export default function App() {
           }
           const remaining = j.segments.filter((s) => s.index !== seg.index);
           if (remaining.length === 0) {
-            removedWholeJob = true;
-            if (isCapacitorNative() && MediaSave.cleanupCutJob && j.id.startsWith('local-')) {
-              void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
-            }
             continue;
           }
-          nextPlayIndex = remaining[0]?.index ?? null;
           nextJobs.push({
             ...j,
             segments: remaining,
@@ -2402,7 +2541,7 @@ export default function App() {
         `Part ${String(seg.index).padStart(2, '0')} dihapus (${formatBytes(seg.sizeBytes)} dibebaskan).`
       );
     },
-    [activeJobId, selectedSegmentIndex]
+    [activeJobId, jobs, selectedSegmentIndex]
   );
 
   const handleDeleteUploadedSegmentsForJob = useCallback(
@@ -2432,9 +2571,14 @@ export default function App() {
       }
 
       const uploadedIdxSet = new Set(uploadedSegs.map((s) => s.index));
-      let freedBytes = uploadedSegs.reduce((sum, s) => sum + (s.sizeBytes || 0), 0);
-      let nextPlayIndex: number | null = null;
-      let removedWholeJob = false;
+      const freedBytes = uploadedSegs.reduce((sum, s) => sum + (s.sizeBytes || 0), 0);
+      const remainingSegs = target.segments.filter((s) => !uploadedIdxSet.has(s.index));
+      const removedWholeJob = remainingSegs.length === 0;
+      const nextPlayIndex: number | null = remainingSegs[0]?.index ?? null;
+
+      if (removedWholeJob && isCapacitorNative() && MediaSave.cleanupCutJob && jobId.startsWith('local-')) {
+        void MediaSave.cleanupCutJob({ jobId }).catch(() => undefined);
+      }
 
       setJobs((prev) => {
         const nextJobs: VideoJob[] = [];
@@ -2445,13 +2589,8 @@ export default function App() {
           }
           const remaining = j.segments.filter((s) => !uploadedIdxSet.has(s.index));
           if (remaining.length === 0) {
-            removedWholeJob = true;
-            if (isCapacitorNative() && MediaSave.cleanupCutJob && j.id.startsWith('local-')) {
-              void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
-            }
             continue;
           }
-          nextPlayIndex = remaining[0]?.index ?? null;
           nextJobs.push({
             ...j,
             segments: remaining,
@@ -2537,14 +2676,23 @@ export default function App() {
     if (totalRemoved === 0) return;
 
     const keySet = new Set(keysToRemove);
+    for (const j of jobs) {
+      if (
+        j.segments.length > 0 &&
+        j.segments.every((s) => keySet.has(`${j.id}:${s.index}`)) &&
+        isCapacitorNative() &&
+        MediaSave.cleanupCutJob &&
+        j.id.startsWith('local-')
+      ) {
+        void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
+      }
+    }
+
     setJobs((prev) => {
       const nextJobs: VideoJob[] = [];
       for (const j of prev) {
         const remaining = j.segments.filter((s) => !keySet.has(`${j.id}:${s.index}`));
         if (j.segments.length > 0 && remaining.length === 0) {
-          if (isCapacitorNative() && MediaSave.cleanupCutJob && j.id.startsWith('local-')) {
-            void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
-          }
           continue;
         }
         nextJobs.push({
@@ -2578,7 +2726,9 @@ export default function App() {
           : jobs.filter(
               (j) =>
                 j.status === 'completed' ||
-                j.status === 'error'
+                j.status === 'error' ||
+                (!reattachingJobIdsRef.current.has(`dl:${j.id}`) &&
+                  !reattachingJobIdsRef.current.has(`cut:${j.id}`))
             );
       if (targetJobs.length === 0) return;
       for (const j of targetJobs) {
@@ -2680,7 +2830,9 @@ export default function App() {
     ? 4
     : isJobRunning || submitting
       ? 3
-      : (sourceType === 'facebook' && facebookUrl.trim()) || (sourceType === 'upload' && videoFile) || sourceType === 'demo'
+      : (sourceType === 'facebook' && facebookUrl.trim()) ||
+          (sourceType === 'upload' && (videoFile || nativePickedVideo)) ||
+          sourceType === 'demo'
         ? 2
         : 1;
 
@@ -3111,25 +3263,47 @@ export default function App() {
                     onChange={(e) => {
                       const file = e.target.files?.[0] || null;
                       setVideoFile(file);
+                      setNativePickedVideo(null);
                       setSubmitError(null);
                     }}
                     className="hidden"
                   />
                   <button
                     type="button"
-                    onClick={() => videoInputRef.current?.click()}
-                    className="w-full py-6 px-4 border border-dashed border-slate-300 rounded-lg bg-slate-50 hover:bg-slate-100/80 transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
+                    disabled={pickingNativeVideo}
+                    onClick={() => void handlePickLocalVideo()}
+                    className="w-full py-6 px-4 border border-dashed border-slate-300 rounded-lg bg-slate-50 hover:bg-slate-100/80 disabled:opacity-60 transition-colors flex flex-col items-center justify-center text-center cursor-pointer"
                   >
-                    <Upload className="w-6 h-6 text-slate-500 mb-2" />
-                    <span className="text-sm font-medium text-slate-800">
-                      {videoFile ? videoFile.name : 'Pilih file video dari komputer'}
+                    {pickingNativeVideo ? (
+                      <Loader2 className="w-6 h-6 text-blue-600 animate-spin mb-2" />
+                    ) : (
+                      <Upload className="w-6 h-6 text-slate-500 mb-2" />
+                    )}
+                    <span className="text-sm font-medium text-slate-800 break-all px-2">
+                      {nativePickedVideo
+                        ? nativePickedVideo.name
+                        : videoFile
+                          ? videoFile.name
+                          : isCapacitorNative()
+                            ? 'Pilih video langsung dari galeri/file HP'
+                            : 'Pilih file video dari komputer'}
                     </span>
                     <span className="text-xs text-slate-500 mt-1 tabular-nums">
-                      {videoFile
-                        ? `${formatBytes(videoFile.size)} · Klik untuk mengganti file`
-                        : 'MP4, MOV, WebM, MKV hingga 2 GB+ (cocok untuk video panjang 3+ jam)'}
+                      {nativePickedVideo
+                        ? `${nativePickedVideo.durationSec > 0 ? `${formatDuration(nativePickedVideo.durationSec)} · ` : ''}${nativePickedVideo.sizeBytes > 0 ? `${formatBytes(nativePickedVideo.sizeBytes)} · ` : ''}Siap potong cepat di latar belakang`
+                        : videoFile
+                          ? `${formatBytes(videoFile.size)} · Klik untuk mengganti file`
+                          : 'MP4, MOV, WebM, MKV hingga 2 GB+ (cocok untuk video panjang 3+ jam)'}
                     </span>
                   </button>
+                  {isCapacitorNative() && !nativePickedVideo && !videoFile && (
+                    <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                      <Cpu className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>
+                        Pemilihan file langsung membaca video tanpa salin Base64 agar anti-force close.
+                      </span>
+                    </p>
+                  )}
                 </div>
               )}
 

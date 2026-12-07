@@ -64,11 +64,31 @@ export function useOnlineStatus() {
   );
 
   useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
+    let offlineTimer: number | null = null;
+    const handleOnline = () => {
+      if (offlineTimer !== null) {
+        window.clearTimeout(offlineTimer);
+        offlineTimer = null;
+      }
+      setIsOnline(true);
+    };
+    const handleOffline = () => {
+      if (offlineTimer !== null) {
+        window.clearTimeout(offlineTimer);
+      }
+      offlineTimer = window.setTimeout(() => {
+        offlineTimer = null;
+        if (!navigator.onLine) {
+          setIsOnline(false);
+        }
+      }, 2500);
+    };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     return () => {
+      if (offlineTimer !== null) {
+        window.clearTimeout(offlineTimer);
+      }
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };

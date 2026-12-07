@@ -3010,7 +3010,7 @@ if ($method === 'GET' && $route === '/api/fb-proxy') {
     sendJson(400, ['error' => 'Parameter url video wajib diisi.']);
   }
   $safeMediaUrl = validateSafeFbUrlPhp($mediaUrl);
-  @set_time_limit(300);
+  @set_time_limit(0);
 
   if (function_exists('curl_init')) {
     if (function_exists('header_remove')) {
@@ -3023,7 +3023,9 @@ if ($method === 'GET' && $route === '/api/fb-proxy') {
     $ch = curl_init($safeMediaUrl);
     curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
     curl_setopt($ch, CURLOPT_MAXREDIRS, 5);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 240);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 0);
+    curl_setopt($ch, CURLOPT_LOW_SPEED_LIMIT, 1024);
+    curl_setopt($ch, CURLOPT_LOW_SPEED_TIME, 60);
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
     $reqHeaders = [
       'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',

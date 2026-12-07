@@ -49,7 +49,25 @@ export interface NativeBackgroundStatus {
   notificationsGranted: boolean;
 }
 
+export interface NativePickedVideoFile {
+  uri: string;
+  name: string;
+  sizeBytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+}
+
 interface CapacitorMediaSaveCutPlugin {
+  pickVideoFile?: () => Promise<{
+    cancelled?: boolean;
+    uri?: string;
+    name?: string;
+    sizeBytes?: number;
+    durationSec?: number;
+    width?: number;
+    height?: number;
+  }>;
   probeVideo: (opts: { uri: string }) => Promise<{
     durationSec: number;
     width: number;
@@ -76,6 +94,9 @@ interface CapacitorMediaSaveCutPlugin {
     jobId: string;
     proxyUrl: string;
     directUrl?: string;
+    proxyBaseUrl?: string;
+    probeEndpoint?: string;
+    facebookUrl?: string;
     token?: string;
     title?: string;
     createdAt?: string;
@@ -722,6 +743,40 @@ export async function deleteNativeSegmentFile(opts: {
   }
 }
 
+export async function pickNativeVideoFile(): Promise<
+  | { supported: false }
+  | { supported: true; cancelled: true }
+  | { supported: true; cancelled: false; file: NativePickedVideoFile }
+> {
+  if (!isCapacitorNative() || !MediaSaveCut.pickVideoFile) {
+    return { supported: false };
+  }
+  try {
+    const res = await MediaSaveCut.pickVideoFile();
+    if (!res || res.cancelled || !res.uri) {
+      return { supported: true, cancelled: true };
+    }
+    return {
+      supported: true,
+      cancelled: false,
+      file: {
+        uri: res.uri,
+        name: res.name || 'Video_Lokal.mp4',
+        sizeBytes: res.sizeBytes || 0,
+        durationSec: res.durationSec || 0,
+        width: res.width || 720,
+        height: res.height || 1280,
+      },
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/not implemented|unimplemented/i.test(msg)) {
+      return { supported: false };
+    }
+    throw err;
+  }
+}
+
 export async function pollNativeFbDownloadUntilDone(params: {
   jobId: string;
   onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
@@ -735,7 +790,7 @@ export async function pollNativeFbDownloadUntilDone(params: {
       bridgeErrors = 0;
     } catch (err) {
       bridgeErrors += 1;
-      if (bridgeErrors <= 4) {
+      if (bridgeErrors <= 8) {
         continue;
       }
       throw err;
@@ -767,6 +822,9 @@ export async function fetchFacebookVideoNative(params: {
   createdAt: string;
   proxyUrl: string;
   directUrl?: string;
+  proxyBaseUrl?: string;
+  probeEndpoint?: string;
+  facebookUrl?: string;
   title: string;
   token: string;
   autoStartCut?: boolean;
@@ -781,6 +839,9 @@ export async function fetchFacebookVideoNative(params: {
       jobId: params.jobId,
       proxyUrl: params.proxyUrl,
       directUrl: params.directUrl,
+      proxyBaseUrl: params.proxyBaseUrl,
+      probeEndpoint: params.probeEndpoint,
+      facebookUrl: params.facebookUrl,
       token: params.token,
       title: params.title,
       createdAt: params.createdAt,
@@ -918,9 +979,6 @@ export async function fetchFacebookVideoFile(params: {
           if (totalBytes > 0 && loaded >= totalBytes) {
             break;
           }
-          if (buf.byteLength < CHUNK_BYTES && totalBytes === 0) {
-            break;
-          }
           continue;
         }
 
@@ -951,6 +1009,9 @@ export async function fetchFacebookVideoFile(params: {
             const pct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
             params.onProgress(loaded / (1024 * 1024), pct);
           }
+        }
+        if (totalBytes > 0 && loaded < totalBytes) {
+          throw new Error('Stream terputus sebelum unduhan selesai.');
         }
         break;
       } catch (err) {
@@ -1030,7 +1091,7 @@ export async function pollNativeCutJobUntilDone(params: {
       bridgeErrors = 0;
     } catch (err) {
       bridgeErrors += 1;
-      if (bridgeErrors <= 4) {
+      if (bridgeErrors <= 8) {
         continue;
       }
       throw err;
@@ -1202,7 +1263,9 @@ export async function runBrowserLocalVideoJob(params: {
         onJobUpdate: params.onJobUpdate,
       });
     } finally {
-      await MediaSaveCut.cleanupDownloadJob({ jobId }).catch(() => undefined);
+      if (params.sourceType === 'facebook') {
+        await MediaSaveCut.cleanupDownloadJob({ jobId }).catch(() => undefined);
+      }
     }
   }
 
@@ -1348,7 +1411,19 @@ export async function runBrowserLocalVideoJob(params: {
       });
     } catch (nativeErr) {
       const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
-      if (/UNSUPPORTED_MUXER_CODEC|not implemented|unimplemented/i.test(msg)) {
+      if (/UNSUPPORTED_MUXER_CODEC/i.test(msg)) {
+        const isLongOrLarge =
+          (knownDuration !== undefined && knownDuration > 180) ||
+          (mp4Duration !== null && mp4Duration > 180) ||
+          inputFile.size > 45 * 1024 * 1024;
+        if (isLongOrLarge) {
+          throw new Error(
+            'Format codec audio/video panjang ini belum didukung pemotong cepat HP tanpa server FFmpeg (hindari perekaman ulang berjam-jam). Konversi ke MP4 H.264+AAC atau hubungkan URL Server Video FFmpeg.'
+          );
+        }
+        return null;
+      }
+      if (/not implemented|unimplemented/i.test(msg)) {
         return null;
       }
       throw nativeErr;

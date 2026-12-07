@@ -900,11 +900,6 @@ async function startServer(): Promise<void> {
             await processVideoPipeline(currentJob, inputPathToProcess, logoDestPath, (patch) => {
               updateJob(jobId, patch);
             });
-
-            safeUnlink(rawInputPath);
-            if (uploadedVideoDestPath && uploadedVideoDestPath !== rawInputPath) {
-              safeUnlink(uploadedVideoDestPath);
-            }
           } catch (err) {
             updateJob(jobId, {
               status: 'error',
@@ -913,6 +908,14 @@ async function startServer(): Promise<void> {
               errorMessage:
                 err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses video.',
             });
+          } finally {
+            safeUnlink(rawInputPath);
+            if (uploadedVideoDestPath && uploadedVideoDestPath !== rawInputPath) {
+              safeUnlink(uploadedVideoDestPath);
+            }
+            if (logoDestPath) {
+              safeUnlink(logoDestPath);
+            }
           }
         })();
       } catch (err) {

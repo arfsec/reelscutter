@@ -167,7 +167,6 @@ jobs:
           fg_service_java = textwrap.dedent("""\\
               package com.limopancer.reelscutter;
 
-              import android.app.AlarmManager;
               import android.app.Notification;
               import android.app.NotificationChannel;
               import android.app.NotificationManager;
@@ -181,7 +180,6 @@ jobs:
               import android.os.Build;
               import android.os.IBinder;
               import android.os.PowerManager;
-              import android.os.SystemClock;
               import androidx.core.app.NotificationCompat;
 
               public class ReelsCutterForegroundService extends Service {
@@ -297,7 +295,7 @@ jobs:
                       Context appCtx = context.getApplicationContext();
                       initDaemonFromPrefs(appCtx);
                       try {
-                          if (daemonPinned) {
+                          if (daemonPinned || activeTaskCount > 0) {
                               startOrUpdate(
                                   appCtx,
                                   "ReelsCutter · Mode Latar Belakang Aktif",
@@ -306,16 +304,8 @@ jobs:
                               );
                               return;
                           }
-                          Intent intent = new Intent(appCtx, ReelsCutterForegroundService.class);
-                          intent.setAction(ACTION_STOP);
-                          appCtx.startService(intent);
-                      } catch (Exception ignored) {
-                          try {
-                              if (!daemonPinned) {
-                                  appCtx.stopService(new Intent(appCtx, ReelsCutterForegroundService.class));
-                              }
-                          } catch (Exception ignored2) {}
-                      }
+                          appCtx.stopService(new Intent(appCtx, ReelsCutterForegroundService.class));
+                      } catch (Exception ignored) {}
                   }
 
                   private void ensureChannel() {
@@ -386,9 +376,9 @@ jobs:
                           flags |= PendingIntent.FLAG_IMMUTABLE;
                       }
                       PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, flags);
-                      int smallIcon = getApplicationInfo().icon != 0
-                          ? getApplicationInfo().icon
-                          : android.R.drawable.stat_sys_download;
+                      int smallIcon = progress >= 0
+                          ? android.R.drawable.stat_sys_download
+                          : android.R.drawable.stat_notify_sync;
 
                       NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
                           .setContentTitle(title)
@@ -536,30 +526,40 @@ jobs:
                   @Override
                   public void onTaskRemoved(Intent rootIntent) {
                       if (daemonPinned || activeTaskCount > 0) {
-                          Context appCtx = getApplicationContext();
-                          String title = "ReelsCutter · Mode Latar Belakang Aktif";
-                          String text = activeTaskCount > 0 ? "Menjaga proses video tetap berjalan..." : "Berjalan di latar belakang seperti Termux";
-                          startOrUpdate(appCtx, title, text, -1);
-                          try {
-                              Intent restartIntent = new Intent(appCtx, ReelsCutterForegroundService.class);
-                              restartIntent.setAction(ACTION_START_OR_UPDATE);
-                              restartIntent.putExtra(EXTRA_TITLE, title);
-                              restartIntent.putExtra(EXTRA_TEXT, text);
-                              restartIntent.putExtra(EXTRA_PROGRESS, -1);
-                              int piFlags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_UPDATE_CURRENT;
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                  piFlags |= PendingIntent.FLAG_IMMUTABLE;
-                              }
-                              PendingIntent pi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                                  ? PendingIntent.getForegroundService(appCtx, 4092, restartIntent, piFlags)
-                                  : PendingIntent.getService(appCtx, 4092, restartIntent, piFlags);
-                              AlarmManager am = (AlarmManager) appCtx.getSystemService(Context.ALARM_SERVICE);
-                              if (am != null) {
-                                  am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1200L, pi);
-                              }
-                          } catch (Exception ignored) {}
+                          ensureChannel();
+                          acquireLocks();
+                          if (foregroundStarted) {
+                              try {
+                                  Notification n = buildNotification(
+                                      "ReelsCutter · Mode Latar Belakang Aktif",
+                                      activeTaskCount > 0
+                                          ? "Menjaga proses video tetap berjalan..."
+                                          : "Berjalan di latar belakang seperti Termux",
+                                      -1
+                                  );
+                                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                                  if (nm != null) {
+                                      nm.notify(NOTIFICATION_ID, n);
+                                  }
+                              } catch (Exception ignored) {}
+                          }
                       }
                       super.onTaskRemoved(rootIntent);
+                  }
+
+                  // Android 15+ (API 35+) dataSync FGS timeout handler prevents RemoteServiceException crashes
+                  public void onTimeout(int startId, int fgsType) {
+                      releaseLocks();
+                      foregroundStarted = false;
+                      serviceActive = false;
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                              stopForeground(STOP_FOREGROUND_REMOVE);
+                          } else {
+                              stopForeground(true);
+                          }
+                      } catch (Exception ignored) {}
+                      stopSelf(startId);
                   }
 
                   @Override
@@ -567,6 +567,13 @@ jobs:
                       releaseLocks();
                       foregroundStarted = false;
                       serviceActive = false;
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                              stopForeground(STOP_FOREGROUND_REMOVE);
+                          } else {
+                              stopForeground(true);
+                          }
+                      } catch (Exception ignored) {}
                       super.onDestroy();
                   }
 
@@ -642,6 +649,8 @@ jobs:
               import java.util.concurrent.ExecutorService;
               import java.util.concurrent.Executors;
               import java.util.concurrent.atomic.AtomicInteger;
+              import java.util.regex.Matcher;
+              import java.util.regex.Pattern;
               import org.json.JSONObject;
 
               @CapacitorPlugin(name = "MediaSave")
@@ -927,6 +936,74 @@ jobs:
                   }
 
                   @PluginMethod
+                  public void httpJsonRequest(PluginCall call) {
+                      final String urlStr = call.getString("url", "");
+                      final String method = call.getString("method", "GET").toUpperCase(Locale.ROOT);
+                      final String bodyStr = call.getString("body", "");
+                      final String bearer = call.getString("bearer", "");
+                      final String licenseHeader = call.getString("licenseToken", "");
+                      final String adminHeader = call.getString("adminToken", "");
+
+                      if (urlStr == null || urlStr.isEmpty()) {
+                          call.reject("URL permintaan kosong.");
+                          return;
+                      }
+
+                      final Context safeCtx = appCtx();
+                      CUT_EXECUTOR.execute(() -> {
+                          HttpURLConnection conn = null;
+                          try {
+                              waitBrieflyForNetwork(safeCtx);
+                              URL u = new URL(urlStr);
+                              conn = (HttpURLConnection) u.openConnection();
+                              conn.setRequestMethod(method);
+                              conn.setConnectTimeout(20000);
+                              conn.setReadTimeout(35000);
+                              conn.setRequestProperty("Accept", "application/json");
+                              if (bearer != null && !bearer.isEmpty()) {
+                                  conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                              }
+                              if (licenseHeader != null && !licenseHeader.isEmpty()) {
+                                  conn.setRequestProperty("X-License-Token", licenseHeader);
+                              }
+                              if (adminHeader != null && !adminHeader.isEmpty()) {
+                                  conn.setRequestProperty("X-Admin-Token", adminHeader);
+                              }
+                              if ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method)) {
+                                  conn.setDoOutput(true);
+                                  conn.setRequestProperty("Content-Type", "application/json");
+                                  byte[] out = (bodyStr != null ? bodyStr : "{}").getBytes(StandardCharsets.UTF_8);
+                                  try (OutputStream os = conn.getOutputStream()) {
+                                      os.write(out);
+                                  }
+                              }
+
+                              int code = conn.getResponseCode();
+                              InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
+                              StringBuilder sb = new StringBuilder();
+                              if (is != null) {
+                                  try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                                      String line;
+                                      while ((line = br.readLine()) != null) {
+                                          sb.append(line);
+                                      }
+                                  }
+                              }
+                              String ct = conn.getContentType() != null ? conn.getContentType() : "application/json";
+                              JSObject ret = new JSObject();
+                              ret.put("status", code);
+                              ret.put("contentType", ct);
+                              ret.put("body", sb.toString());
+                              call.resolve(ret);
+                          } catch (Exception e) {
+                              call.reject("Permintaan jaringan gagal: " + e.getMessage(), e);
+                          } finally {
+                              if (conn != null) conn.disconnect();
+                          }
+                      });
+                  }
+
+                  @PluginMethod
                   public void pickVideoFile(PluginCall call) {
                       try {
                           Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -957,12 +1034,17 @@ jobs:
                       }
                       final Uri pickedUri = result.getData().getData();
                       final Context safeCtx = appCtx();
+                      boolean persistGranted = false;
                       try {
                           safeCtx.getContentResolver().takePersistableUriPermission(
                               pickedUri,
                               Intent.FLAG_GRANT_READ_URI_PERMISSION
                           );
-                      } catch (Exception ignored) {}
+                          persistGranted = true;
+                      } catch (Exception ignored) {
+                          persistGranted = false;
+                      }
+                      final boolean isPersistable = persistGranted;
 
                       CUT_EXECUTOR.execute(() -> {
                           String displayName = "Video_Lokal.mp4";
@@ -980,20 +1062,48 @@ jobs:
                               }
                           } catch (Exception ignored) {}
 
+                          Uri effectiveUri = pickedUri;
+                          if ("content".equalsIgnoreCase(pickedUri.getScheme()) && !isPersistable) {
+                              File pickedDir = new File(safeCtx.getFilesDir(), "ReelsCutterPicked");
+                              deleteRecursive(pickedDir);
+                              pickedDir.mkdirs();
+                              String safeFile = displayName.replaceAll("[^a-zA-Z0-9._-]+", "_");
+                              if (safeFile.isEmpty()) safeFile = "picked_video.mp4";
+                              File localCopy = new File(pickedDir, System.currentTimeMillis() + "_" + safeFile);
+                              try (InputStream in = safeCtx.getContentResolver().openInputStream(pickedUri);
+                                   FileOutputStream out = new FileOutputStream(localCopy)) {
+                                  if (in != null) {
+                                      byte[] copyBuf = new byte[131072];
+                                      int len;
+                                      while ((len = in.read(copyBuf)) > 0) {
+                                          out.write(copyBuf, 0, len);
+                                      }
+                                      if (localCopy.length() > 0L) {
+                                          effectiveUri = Uri.fromFile(localCopy);
+                                          sizeBytes = localCopy.length();
+                                      } else {
+                                          localCopy.delete();
+                                      }
+                                  }
+                              } catch (Exception ignored) {
+                                  if (localCopy.exists()) localCopy.delete();
+                              }
+                          }
+
                           double durationSec = 0.0;
                           int width = 720;
                           int height = 1280;
                           MediaMetadataRetriever mmr = new MediaMetadataRetriever();
                           MediaExtractor ex = null;
                           try {
-                              setRetrieverDataSource(safeCtx, mmr, pickedUri.toString());
+                              setRetrieverDataSource(safeCtx, mmr, effectiveUri.toString());
                               long durationMs = parseLongSafe(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION), 0L);
                               width = parseIntSafe(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), 720);
                               height = parseIntSafe(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 1280);
                               int rot = parseIntSafe(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION), 0);
                               if (durationMs <= 0) {
                                   ex = new MediaExtractor();
-                                  setExtractorDataSource(safeCtx, ex, pickedUri.toString());
+                                  setExtractorDataSource(safeCtx, ex, effectiveUri.toString());
                                   for (int t = 0; t < ex.getTrackCount(); t++) {
                                       MediaFormat fmt = ex.getTrackFormat(t);
                                       if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
@@ -1018,7 +1128,7 @@ jobs:
 
                           JSObject ret = new JSObject();
                           ret.put("cancelled", false);
-                          ret.put("uri", pickedUri.toString());
+                          ret.put("uri", effectiveUri.toString());
                           ret.put("name", displayName);
                           ret.put("sizeBytes", sizeBytes);
                           ret.put("durationSec", durationSec);
@@ -1145,8 +1255,8 @@ jobs:
                                   sampleBytes = ex.readSampleData(probeBuf, 0);
                               }
                               // Faststart MP4s have full moov duration at byte 0 even if truncated at 4s;
-                              // require actual readable video sample near the declared end.
-                              if (sampleBytes <= 0 || endPtsUs < (durMs * 1000L - 40_000_000L)) {
+                              // require actual readable video sample near the declared end (allow long GOPs on valid multi-hour files).
+                              if (sampleBytes <= 0 || (endPtsUs < (durMs * 500L) && endPtsUs < (durMs * 1000L - 120_000_000L))) {
                                   return 0L;
                               }
                           } else {
@@ -1263,6 +1373,8 @@ jobs:
                               boolean hasProxy = !proxyUrl.isEmpty();
                               boolean useDirect = hasDirect;
                               boolean switchedOnce = false;
+                              boolean refreshedOnce = false;
+                              final Pattern crPattern = Pattern.compile("bytes\\\\\\\\s+(\\\\\\\\d+)-(\\\\\\\\d+)/(\\\\\\\\d+|\\\\\\\\*)", Pattern.CASE_INSENSITIVE);
 
                               while (true) {
                                   String targetUrl = (useDirect && hasDirect) ? directUrl : (hasProxy ? proxyUrl : directUrl);
@@ -1279,10 +1391,28 @@ jobs:
                                               conn.disconnect();
                                               continue;
                                           }
+                                          // Refresh signed FB CDN URL if link expired mid-download on multi-hour videos (403/410)
+                                          if ((code == 403 || code == 410 || code == 404) && !refreshedOnce && canProbeNative) {
+                                              refreshedOnce = true;
+                                              switchedOnce = false;
+                                              conn.disconnect();
+                                              String[] refreshed = probeFbMediaNative(probeEndpoint, facebookUrl, token);
+                                              directUrl = refreshed[0];
+                                              hasDirect = !directUrl.isEmpty();
+                                              if (proxyBaseUrl != null && !proxyBaseUrl.isEmpty() && hasDirect) {
+                                                  String sep = proxyBaseUrl.contains("?") ? "&" : "?";
+                                                  proxyUrl = proxyBaseUrl + sep + "url=" + URLEncoder.encode(directUrl, "UTF-8")
+                                                      + (token != null && !token.isEmpty() ? "&token=" + URLEncoder.encode(token, "UTF-8") : "");
+                                                  hasProxy = true;
+                                              }
+                                              useDirect = hasDirect;
+                                              continue;
+                                          }
                                           switchedOnce = false;
                                           throw new Exception("Gagal mengunduh video Facebook (HTTP " + code + ").");
                                       }
                                       switchedOnce = false;
+                                      refreshedOnce = false;
 
                                       if (code == 416 && totalBytes > 0L && downloaded >= totalBytes) {
                                           conn.disconnect();
@@ -1294,13 +1424,25 @@ jobs:
                                       }
 
                                       boolean isPartial = (code == 206);
+                                      long skipRemaining = (!isPartial && downloaded > 0L) ? downloaded : 0L;
                                       if (isPartial) {
                                           String cr = conn.getHeaderField("Content-Range");
                                           if (cr != null) {
-                                              int slash = cr.lastIndexOf('/');
-                                              if (slash >= 0) {
-                                                  long parsedTotal = parseLongSafe(cr.substring(slash + 1).trim(), 0L);
-                                                  if (parsedTotal > 0L) totalBytes = parsedTotal;
+                                              Matcher m = crPattern.matcher(cr.trim());
+                                              if (m.find()) {
+                                                  long rangeStart = parseLongSafe(m.group(1), downloaded);
+                                                  if (rangeStart > downloaded) {
+                                                      conn.disconnect();
+                                                      throw new Exception("Offset Content-Range melompat saat melanjutkan unduhan.");
+                                                  }
+                                                  if (rangeStart < downloaded) {
+                                                      skipRemaining = downloaded - rangeStart;
+                                                  }
+                                                  String totStr = m.group(3);
+                                                  if (totStr != null && !"*".equals(totStr)) {
+                                                      long parsedTotal = parseLongSafe(totStr, 0L);
+                                                      if (parsedTotal > 0L) totalBytes = parsedTotal;
+                                                  }
                                               }
                                           }
                                       } else {
@@ -1310,7 +1452,6 @@ jobs:
                                           }
                                       }
 
-                                      long skipRemaining = (!isPartial && downloaded > 0L) ? downloaded : 0L;
                                       boolean append = (downloaded > 0L);
                                       try (InputStream in = conn.getInputStream();
                                            FileOutputStream fos = new FileOutputStream(outFile, append)) {
@@ -1551,10 +1692,12 @@ jobs:
                   }
 
                   private int readAudioSampleSafe(MediaExtractor audioEx, ByteBuffer[] audioBufRef) {
+                      audioBufRef[0].clear();
                       try {
                           return audioEx.readSampleData(audioBufRef[0], 0);
                       } catch (IllegalArgumentException smallBuf) {
                           audioBufRef[0] = ByteBuffer.allocateDirect(2 * 1024 * 1024);
+                          audioBufRef[0].clear();
                           return audioEx.readSampleData(audioBufRef[0], 0);
                       }
                   }
@@ -1779,8 +1922,15 @@ jobs:
                               throw new Exception("UNSUPPORTED_MUXER_CODEC: Trek video tidak ditemukan.");
                           }
 
-                          boolean isWebmVideo = videoMime.contains("vp8") || videoMime.contains("vp9") || videoMime.contains("av01");
-                          boolean isMp4CompatibleVideo = videoMime.contains("avc") || videoMime.contains("hevc") || videoMime.contains("mp4v") || videoMime.contains("h264");
+                          boolean isAv1 = videoMime.contains("av01");
+                          boolean isVp8OrVp9 = videoMime.contains("vp8") || videoMime.contains("vp9");
+                          boolean isAudioWebm = audioTrackIdx >= 0 && (audioMime.contains("opus") || audioMime.contains("vorbis"));
+                          boolean isWebmVideo = isVp8OrVp9 || (isAv1 && isAudioWebm);
+                          boolean isMp4CompatibleVideo = videoMime.contains("avc")
+                              || videoMime.contains("hevc")
+                              || videoMime.contains("mp4v")
+                              || videoMime.contains("h264")
+                              || (isAv1 && !isAudioWebm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
                           if (!isMp4CompatibleVideo && !isWebmVideo) {
                               throw new Exception("UNSUPPORTED_MUXER_CODEC: Codec " + videoMime);
                           }
@@ -1851,7 +2001,15 @@ jobs:
                               activeMuxer.setOrientationHint(rotation);
                           }
                           int muxVideoTrack = activeMuxer.addTrack(videoFormat);
-                          int muxAudioTrack = (audioEx != null && audioFormat != null) ? activeMuxer.addTrack(audioFormat) : -1;
+                          int muxAudioTrack = -1;
+                          if (audioEx != null && audioFormat != null && audioStateRefs[0] != 0L) {
+                              try {
+                                  muxAudioTrack = activeMuxer.addTrack(audioFormat);
+                              } catch (Exception ignoredAudioAddErr) {
+                                  muxAudioTrack = -1;
+                                  audioStateRefs[0] = 0L;
+                              }
+                          }
                           activeMuxer.start();
                           muxerStarted = true;
 
@@ -1860,10 +2018,12 @@ jobs:
 
                           while (true) {
                               int sampleSize;
+                              videoBuf.clear();
                               try {
                                   sampleSize = videoEx.readSampleData(videoBuf, 0);
                               } catch (IllegalArgumentException smallBufErr) {
                                   videoBuf = ByteBuffer.allocateDirect(8 * 1024 * 1024);
+                                  videoBuf.clear();
                                   sampleSize = videoEx.readSampleData(videoBuf, 0);
                               }
                               if (sampleSize < 0) break;
@@ -1889,7 +2049,7 @@ jobs:
                                   framesSinceTarget++;
                                   boolean durationLooksValid = (totalDurationUs > 0L) && (samplePtsUs <= totalDurationUs);
                                   boolean remainingEnough = !durationLooksValid || (totalDurationUs - samplePtsUs > 2_000_000L);
-                                  if (remainingEnough && (isKey || framesSinceTarget > 1800)) {
+                                  if (remainingEnough && (isKey || framesSinceTarget > 4500)) {
                                       drainInterleavedAudio(audioEx, muxAudioTrack, activeMuxer, audioBufRef, partStartUs, samplePtsUs - 1L, audioStateRefs);
                                       activeMuxer.stop();
                                       activeMuxer.release();
@@ -1924,13 +2084,21 @@ jobs:
                                           activeMuxer.setOrientationHint(rotation);
                                       }
                                       muxVideoTrack = activeMuxer.addTrack(videoFormat);
-                                      muxAudioTrack = (audioEx != null && audioFormat != null) ? activeMuxer.addTrack(audioFormat) : -1;
+                                      muxAudioTrack = -1;
+                                      if (audioEx != null && audioFormat != null && audioStateRefs[0] != 0L) {
+                                          try {
+                                              muxAudioTrack = activeMuxer.addTrack(audioFormat);
+                                          } catch (Exception ignoredAudioAddErr2) {
+                                              muxAudioTrack = -1;
+                                              audioStateRefs[0] = 0L;
+                                          }
+                                      }
                                       activeMuxer.start();
                                       muxerStarted = true;
                                   }
                               }
 
-                              if (samplePtsUs < partStartUs && !isKey) {
+                              if (partIdx > 1 && samplePtsUs < partStartUs && !isKey) {
                                   if (!videoEx.advance()) break;
                                   continue;
                               }
@@ -1982,25 +2150,38 @@ jobs:
                                   long lastAudUs = drainInterleavedAudio(audioEx, muxAudioTrack, activeMuxer, audioBufRef, Math.max(0L, partStartUs), -1L, audioStateRefs);
                                   long rawEndUs = Math.max(lastVideoSampleUs, lastAudUs);
                                   long finalEndUs = rawEndUs > partStartUs ? rawEndUs : Math.max(lastVideoSampleUs, totalDurationUs);
-                                  activeMuxer.stop();
-                                  activeMuxer.release();
-                                  muxerStarted = false;
-                                  activeMuxer = null;
-
-                                  long safeStartUs = Math.max(0L, partStartUs);
-                                  CutSegmentMeta meta = new CutSegmentMeta();
-                                  meta.index = partIdx;
-                                  meta.filename = partFilename;
-                                  meta.startTime = safeStartUs / 1_000_000.0;
-                                  meta.endTime = Math.max(safeStartUs + 100_000L, finalEndUs) / 1_000_000.0;
-                                  meta.duration = Math.max(0.1, meta.endTime - meta.startTime);
-                                  meta.sizeBytes = partFile.length();
-                                  meta.fileUri = Uri.fromFile(partFile).toString();
-                                  synchronized (state.segments) {
-                                      state.segments.add(meta);
+                                  boolean tailStoppedOk = false;
+                                  try {
+                                      activeMuxer.stop();
+                                      tailStoppedOk = true;
+                                  } catch (Exception tailStopErr) {
+                                      if (partIdx <= 1) {
+                                          throw tailStopErr;
+                                      }
+                                  } finally {
+                                      try { activeMuxer.release(); } catch (Exception ignored) {}
+                                      muxerStarted = false;
+                                      activeMuxer = null;
                                   }
-                                  if (meta.endTime > state.durationSec) {
-                                      state.durationSec = meta.endTime;
+
+                                  if (tailStoppedOk) {
+                                      long safeStartUs = Math.max(0L, partStartUs);
+                                      CutSegmentMeta meta = new CutSegmentMeta();
+                                      meta.index = partIdx;
+                                      meta.filename = partFilename;
+                                      meta.startTime = safeStartUs / 1_000_000.0;
+                                      meta.endTime = Math.max(safeStartUs + 100_000L, finalEndUs) / 1_000_000.0;
+                                      meta.duration = Math.max(0.1, meta.endTime - meta.startTime);
+                                      meta.sizeBytes = partFile.length();
+                                      meta.fileUri = Uri.fromFile(partFile).toString();
+                                      synchronized (state.segments) {
+                                          state.segments.add(meta);
+                                      }
+                                      if (meta.endTime > state.durationSec) {
+                                          state.durationSec = meta.endTime;
+                                      }
+                                  } else {
+                                      partFile.delete();
                                   }
                               } else {
                                   try { activeMuxer.release(); } catch (Exception ignored) {}
@@ -2107,8 +2288,8 @@ jobs:
 
                       try {
                           Context ctx = appCtx();
-                          String filesBase = new File(ctx.getFilesDir(), "ReelsCutterJobs").getCanonicalPath();
-                          String cacheBase = new File(ctx.getCacheDir(), "ReelsCutterJobs").getCanonicalPath();
+                          String filesBase = new File(ctx.getFilesDir(), "ReelsCutterJobs").getCanonicalPath() + File.separator;
+                          String cacheBase = new File(ctx.getCacheDir(), "ReelsCutterJobs").getCanonicalPath() + File.separator;
 
                           if (uriStr != null && !uriStr.isEmpty()) {
                               Uri parsed = Uri.parse(uriStr);
@@ -2153,100 +2334,103 @@ jobs:
 
                   @PluginMethod
                   public void saveVideoToGallery(PluginCall call) {
-                      String uriStr = call.getString("uri");
-                      String filename = call.getString("filename", "ReelsCutter_Video.mp4");
-                      String mimeType = call.getString("mimeType", "video/mp4");
+                      final String uriStr = call.getString("uri");
+                      final String filename = call.getString("filename", "ReelsCutter_Video.mp4");
+                      final String mimeType = call.getString("mimeType", "video/mp4");
 
                       if (uriStr == null || uriStr.isEmpty()) {
                           call.reject("URI video kosong.");
                           return;
                       }
 
-                      try {
-                          Uri srcUri = Uri.parse(uriStr);
-                          if ("file".equals(srcUri.getScheme()) && srcUri.getPath() != null) {
-                              File srcFile = new File(srcUri.getPath());
-                              if (!srcFile.exists() || srcFile.length() <= 0L) {
-                                  call.reject("File video tidak ditemukan di perangkat. Silakan proses ulang video.");
-                                  return;
-                              }
-                          }
-                          ContentResolver resolver = getContext().getContentResolver();
-                          try (InputStream in = "file".equals(srcUri.getScheme()) && srcUri.getPath() != null
-                              ? new FileInputStream(new File(srcUri.getPath()))
-                              : resolver.openInputStream(srcUri)) {
-                              if (in == null) {
-                                  call.reject("Tidak dapat membaca file video sementara.");
-                                  return;
-                              }
-
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                  ContentValues values = new ContentValues();
-                                  values.put(MediaStore.Video.Media.DISPLAY_NAME, filename);
-                                  values.put(MediaStore.Video.Media.MIME_TYPE, mimeType);
-                                  values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReelsCutter");
-                                  values.put(MediaStore.Video.Media.IS_PENDING, 1);
-
-                                  Uri itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
-                                  if (itemUri == null) {
-                                      call.reject("Gagal membuat entri MediaStore Galeri.");
+                      final Context safeCtx = appCtx();
+                      CUT_EXECUTOR.execute(() -> {
+                          try {
+                              Uri srcUri = Uri.parse(uriStr);
+                              if ("file".equals(srcUri.getScheme()) && srcUri.getPath() != null) {
+                                  File srcFile = new File(srcUri.getPath());
+                                  if (!srcFile.exists() || srcFile.length() <= 0L) {
+                                      call.reject("File video tidak ditemukan di perangkat. Silakan proses ulang video.");
                                       return;
                                   }
-                                  try (OutputStream out = resolver.openOutputStream(itemUri)) {
-                                      if (out == null) {
-                                          resolver.delete(itemUri, null, null);
-                                          call.reject("Gagal membuka stream output Galeri.");
+                              }
+                              ContentResolver resolver = safeCtx.getContentResolver();
+                              try (InputStream in = "file".equals(srcUri.getScheme()) && srcUri.getPath() != null
+                                  ? new FileInputStream(new File(srcUri.getPath()))
+                                  : resolver.openInputStream(srcUri)) {
+                                  if (in == null) {
+                                      call.reject("Tidak dapat membaca file video sementara.");
+                                      return;
+                                  }
+
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                      ContentValues values = new ContentValues();
+                                      values.put(MediaStore.Video.Media.DISPLAY_NAME, filename);
+                                      values.put(MediaStore.Video.Media.MIME_TYPE, mimeType);
+                                      values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReelsCutter");
+                                      values.put(MediaStore.Video.Media.IS_PENDING, 1);
+
+                                      Uri itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                                      if (itemUri == null) {
+                                          call.reject("Gagal membuat entri MediaStore Galeri.");
                                           return;
                                       }
-                                      byte[] buf = new byte[65536];
-                                      int len;
-                                      while ((len = in.read(buf)) > 0) {
-                                          out.write(buf, 0, len);
+                                      try (OutputStream out = resolver.openOutputStream(itemUri)) {
+                                          if (out == null) {
+                                              resolver.delete(itemUri, null, null);
+                                              call.reject("Gagal membuka stream output Galeri.");
+                                              return;
+                                          }
+                                          byte[] buf = new byte[65536];
+                                          int len;
+                                          while ((len = in.read(buf)) > 0) {
+                                              out.write(buf, 0, len);
+                                          }
+                                      } catch (Exception writeErr) {
+                                          resolver.delete(itemUri, null, null);
+                                          throw writeErr;
                                       }
-                                  } catch (Exception writeErr) {
-                                      resolver.delete(itemUri, null, null);
-                                      throw writeErr;
-                                  }
-                                  values.clear();
-                                  values.put(MediaStore.Video.Media.IS_PENDING, 0);
-                                  resolver.update(itemUri, values, null, null);
+                                      values.clear();
+                                      values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                                      resolver.update(itemUri, values, null, null);
 
-                                  JSObject ret = new JSObject();
-                                  ret.put("uri", itemUri.toString());
-                                  ret.put("location", "Galeri HP · Movies/ReelsCutter/" + filename);
-                                  call.resolve(ret);
-                              } else {
-                                  File dir = new File(
-                                      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                                      "ReelsCutter"
-                                  );
-                                  if (!dir.exists() && !dir.mkdirs()) {
-                                      call.reject("Gagal membuat folder Movies/ReelsCutter.");
-                                      return;
-                                  }
-                                  File dest = new File(dir, filename);
-                                  try (OutputStream out = new FileOutputStream(dest)) {
-                                      byte[] buf = new byte[65536];
-                                      int len;
-                                      while ((len = in.read(buf)) > 0) {
-                                          out.write(buf, 0, len);
+                                      JSObject ret = new JSObject();
+                                      ret.put("uri", itemUri.toString());
+                                      ret.put("location", "Galeri HP · Movies/ReelsCutter/" + filename);
+                                      call.resolve(ret);
+                                  } else {
+                                      File dir = new File(
+                                          Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                                          "ReelsCutter"
+                                      );
+                                      if (!dir.exists() && !dir.mkdirs()) {
+                                          call.reject("Gagal membuat folder Movies/ReelsCutter.");
+                                          return;
                                       }
+                                      File dest = new File(dir, filename);
+                                      try (OutputStream out = new FileOutputStream(dest)) {
+                                          byte[] buf = new byte[65536];
+                                          int len;
+                                          while ((len = in.read(buf)) > 0) {
+                                              out.write(buf, 0, len);
+                                          }
+                                      }
+                                      MediaScannerConnection.scanFile(
+                                          safeCtx,
+                                          new String[]{dest.getAbsolutePath()},
+                                          new String[]{mimeType},
+                                          null
+                                      );
+                                      JSObject ret = new JSObject();
+                                      ret.put("uri", Uri.fromFile(dest).toString());
+                                      ret.put("location", "Galeri HP · Movies/ReelsCutter/" + filename);
+                                      call.resolve(ret);
                                   }
-                                  MediaScannerConnection.scanFile(
-                                      getContext(),
-                                      new String[]{dest.getAbsolutePath()},
-                                      new String[]{mimeType},
-                                      null
-                                  );
-                                  JSObject ret = new JSObject();
-                                  ret.put("uri", Uri.fromFile(dest).toString());
-                                  ret.put("location", "Galeri HP · Movies/ReelsCutter/" + filename);
-                                  call.resolve(ret);
                               }
+                          } catch (Exception e) {
+                              call.reject("Gagal menyimpan ke Galeri: " + e.getMessage(), e);
                           }
-                      } catch (Exception e) {
-                          call.reject("Gagal menyimpan ke Galeri: " + e.getMessage(), e);
-                      }
+                      });
                   }
 
                   @PluginMethod
@@ -2314,7 +2498,7 @@ jobs:
                               outDir.mkdirs();
                               String cleanBase = desiredName.replaceAll("[^a-zA-Z0-9._-]+", "_");
                               if (!cleanBase.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
-                                  cleanBase = cleanBase.replaceFirst("\\\\.[^.]+$", "") + ".mp4";
+                                  cleanBase = cleanBase.replaceFirst("\\\\\\\\.[^.]+$", "") + ".mp4";
                               }
                               File outFile = new File(outDir, cleanBase);
 
@@ -2328,7 +2512,14 @@ jobs:
                               muxer = new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
                               if (rotation != 0) muxer.setOrientationHint(rotation);
                               int muxV = muxer.addTrack(videoFormat);
-                              int muxA = (audioEx != null && audioFormat != null) ? muxer.addTrack(audioFormat) : -1;
+                              int muxA = -1;
+                              if (audioEx != null && audioFormat != null) {
+                                  try {
+                                      muxA = muxer.addTrack(audioFormat);
+                                  } catch (Exception ignoredNormAudioErr) {
+                                      muxA = -1;
+                                  }
+                              }
                               muxer.start();
                               muxerStarted = true;
 
@@ -2342,10 +2533,12 @@ jobs:
 
                               while (true) {
                                   int vSize;
+                                  vBuf.clear();
                                   try {
                                       vSize = videoEx.readSampleData(vBuf, 0);
                                   } catch (IllegalArgumentException small) {
                                       vBuf = ByteBuffer.allocateDirect(8 * 1024 * 1024);
+                                      vBuf.clear();
                                       vSize = videoEx.readSampleData(vBuf, 0);
                                   }
                                   if (vSize < 0) break;
@@ -2581,6 +2774,7 @@ jobs:
                               if (ws != null) {
                                   ws.setMediaPlaybackRequiresUserGesture(false);
                               }
+                              wv.setNetworkAvailable(true);
                           } catch (Exception ignored) {}
                       }
                   }
@@ -2589,8 +2783,9 @@ jobs:
                       if (!ReelsCutterForegroundService.shouldKeepWebViewAlive()) return;
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           try {
-                              getBridge().getWebView().onResume();
-                              getBridge().getWebView().resumeTimers();
+                              WebView wv = getBridge().getWebView();
+                              wv.onResume();
+                              wv.resumeTimers();
                           } catch (Exception ignored) {}
                       }
                   }
@@ -2629,12 +2824,20 @@ jobs:
                   }
 
                   @Override
+                  public void onWindowFocusChanged(boolean hasFocus) {
+                      super.onWindowFocusChanged(hasFocus);
+                      if (!hasFocus) {
+                          keepWebViewTimersAlive();
+                      }
+                  }
+
+                  @Override
                   public void onPause() {
                       super.onPause();
                       isActivityBackgrounded = true;
                       keepWebViewTimersAlive();
                       keepAliveHandler.removeCallbacks(keepAliveTick);
-                      keepAliveHandler.postDelayed(keepAliveTick, 120L);
+                      keepAliveHandler.postDelayed(keepAliveTick, 1500L);
                   }
 
                   @Override
@@ -2643,7 +2846,7 @@ jobs:
                       isActivityBackgrounded = true;
                       keepWebViewTimersAlive();
                       keepAliveHandler.removeCallbacks(keepAliveTick);
-                      keepAliveHandler.postDelayed(keepAliveTick, 150L);
+                      keepAliveHandler.postDelayed(keepAliveTick, 1500L);
                   }
 
                   @Override

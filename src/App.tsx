@@ -26,7 +26,6 @@ import {
   Scissors,
   Search,
   ShieldCheck,
-  Sparkles,
   Tag,
   Trash2,
   Type,
@@ -78,6 +77,7 @@ import {
   pollNativeFbDownloadUntilDone,
   requestNativeIgnoreBatteryOptimizations,
   requestNativeNotificationPermission,
+  resilientJsonFetch,
   runBrowserLocalVideoJob,
   setNativePersistentBackgroundMode,
   startNativeBackgroundKeepAlive,
@@ -563,7 +563,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const resp = await fetch(licenseUrl('/api/license/public-info'));
+        const resp = await resilientJsonFetch(licenseUrl('/api/license/public-info'));
         if (resp.ok) {
           const data = await parseJsonSafe<Partial<PublicLicenseInfo>>(resp);
           setPublicInfo((prev) => ({ ...prev, ...data }));
@@ -1057,7 +1057,7 @@ export default function App() {
             }
             let errMsg = `Gagal mengunduh segmen (HTTP ${resp.status}).`;
             try {
-              const errJson = (await resp.json()) as { error?: string };
+              const errJson = await parseJsonSafe<{ error?: string }>(resp);
               if (errJson?.error) errMsg = errJson.error;
             } catch {
               // ignore non-json
@@ -1346,14 +1346,11 @@ export default function App() {
         if (err instanceof Error && err.name === 'AbortError') {
           return;
         }
-        setUploadGuide({
-          jobId: targetJob.id,
-          partIndex: seg.index,
-          seoTitle: seo.title,
-          fullText: seo.fullText,
-          filename: seo.filename,
-          seg,
-        });
+        setDownloadError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Gagal membagikan video ke Facebook Reels. Silakan simpan video terlebih dahulu.'
+        );
       } finally {
         setDownloadProgress((curr) => (curr?.key === uploadMarker ? null : curr));
       }
@@ -1396,15 +1393,19 @@ export default function App() {
     if (!savedKey) return null;
     try {
       const identity = await getDeviceIdentity();
-      const reAuth = await fetch(licenseUrl('/api/license/activate'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          licenseKey: savedKey,
-          deviceId: identity.deviceId,
-          deviceLabel: identity.deviceLabel,
-        }),
-      });
+      const reAuth = await resilientJsonFetch(
+        licenseUrl('/api/license/activate'),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            licenseKey: savedKey,
+            deviceId: identity.deviceId,
+            deviceLabel: identity.deviceLabel,
+          }),
+        },
+        2
+      );
       const ct = (reAuth.headers.get('content-type') || '').toLowerCase();
       if (ct.includes('application/json')) {
         const reData = await parseJsonSafe<{
@@ -1429,12 +1430,16 @@ export default function App() {
   const refreshLicenseSession = useCallback(async () => {
     if (!licenseToken) return;
     try {
-      const resp = await fetch(licenseUrl('/api/license/me'), {
-        headers: {
-          Authorization: `Bearer ${licenseToken}`,
-          'X-License-Token': licenseToken,
+      const resp = await resilientJsonFetch(
+        licenseUrl('/api/license/me'),
+        {
+          headers: {
+            Authorization: `Bearer ${licenseToken}`,
+            'X-License-Token': licenseToken,
+          },
         },
-      });
+        2
+      );
       if (resp.status === 401) {
         await silentlyRenewLicenseToken();
         return;
@@ -1486,9 +1491,13 @@ export default function App() {
       return;
     }
     try {
-      const resp = await fetch(apiUrl('/api/jobs'), {
-        headers: { Authorization: `Bearer ${activeStudioBearer}` },
-      });
+      const resp = await resilientJsonFetch(
+        apiUrl('/api/jobs'),
+        {
+          headers: { Authorization: `Bearer ${activeStudioBearer}` },
+        },
+        3
+      );
       if (resp.status === 401) {
         if (licenseToken) {
           void refreshLicenseSession();
@@ -1496,8 +1505,8 @@ export default function App() {
         return;
       }
       if (!resp.ok) return;
-      const data = (await resp.json()) as { jobs: VideoJob[] };
-      setJobs(data.jobs);
+      const data = await parseJsonSafe<{ jobs: VideoJob[] }>(resp);
+      setJobs(Array.isArray(data.jobs) ? data.jobs : []);
       if (data.jobs.length > 0) {
         setActiveJobId((curr) => curr ?? data.jobs[0].id);
         setSelectedSegmentIndex((curr) => curr ?? data.jobs[0].segments[0]?.index ?? null);
@@ -1513,13 +1522,36 @@ export default function App() {
     }
   }, [activeStudioBearer, fetchJobs]);
 
-  const upsertLocalJobState = useCallback((job: VideoJob) => {
-    setActiveJobId((curr) => curr || job.id);
-    setJobs((prev) => {
-      const exists = prev.some((j) => j.id === job.id);
-      return exists ? prev.map((j) => (j.id === job.id ? job : j)) : [job, ...prev];
-    });
-  }, []);
+  const upsertLocalJobState = useCallback(
+    (job: VideoJob, opts?: { preserveExistingConfig?: boolean }) => {
+      setActiveJobId((curr) => curr || job.id);
+      setJobs((prev) => {
+        const existing = prev.find((j) => j.id === job.id);
+        if (!existing) return [job, ...prev];
+        const mergedMetadata =
+          existing.metadata?.title &&
+          existing.metadata.title !== 'Video ReelsCutter' &&
+          (!job.metadata?.title || job.metadata.title === 'Video ReelsCutter')
+            ? job.metadata
+              ? {
+                  ...job.metadata,
+                  title: existing.metadata.title,
+                  thumbnailUrl: existing.metadata.thumbnailUrl ?? job.metadata.thumbnailUrl,
+                }
+              : existing.metadata
+            : job.metadata;
+        const merged: VideoJob = opts?.preserveExistingConfig
+          ? {
+              ...job,
+              config: existing.config || job.config,
+              metadata: mergedMetadata,
+            }
+          : job;
+        return prev.map((j) => (j.id === job.id ? merged : j));
+      });
+    },
+    []
+  );
 
   const fallbackConfigRef = useRef<PipelineConfig>({
     sourceType,
@@ -1589,58 +1621,67 @@ export default function App() {
 
         if (cut.status === 'completed' && segs.length > 0) {
           if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
-          upsertLocalJobState({
-            id: jId,
-            createdAt: jobCreatedAt,
-            status: 'completed',
-            progress: 100,
-            stepLabel: cut.stepLabel || `Selesai memotong ${segs.length} bagian!`,
-            config: cfg,
-            metadata: {
-              title: jobTitle,
-              duration: cut.durationSec || 0,
-              width: cut.width || 720,
-              height: cut.height || 1280,
-              hasAudio: true,
-              audioChannels: 2,
-              estimatedSegments: segs.length,
+          upsertLocalJobState(
+            {
+              id: jId,
+              createdAt: jobCreatedAt,
+              status: 'completed',
+              progress: 100,
+              stepLabel: cut.stepLabel || `Selesai memotong ${segs.length} bagian!`,
+              config: cfg,
+              metadata: {
+                title: jobTitle,
+                duration: cut.durationSec || 0,
+                width: cut.width || 720,
+                height: cut.height || 1280,
+                hasAudio: true,
+                audioChannels: 2,
+                estimatedSegments: segs.length,
+              },
+              segments: segs,
             },
-            segments: segs,
-          });
+            { preserveExistingConfig: true }
+          );
           setSelectedSegmentIndex((curr) => curr ?? segs[0]?.index ?? null);
         } else if (cut.status === 'error') {
           if (pendingFb?.jobId === jId) writeStoredPendingFbJob(null);
-          upsertLocalJobState({
-            id: jId,
-            createdAt: jobCreatedAt,
-            status: 'error',
-            progress: 0,
-            stepLabel: 'Pemrosesan video gagal',
-            errorMessage: cut.error || 'Pemrosesan video di perangkat gagal.',
-            config: cfg,
-            segments: [],
-          });
+          upsertLocalJobState(
+            {
+              id: jId,
+              createdAt: jobCreatedAt,
+              status: 'error',
+              progress: 0,
+              stepLabel: 'Pemrosesan video gagal',
+              errorMessage: cut.error || 'Pemrosesan video di perangkat gagal.',
+              config: cfg,
+              segments: [],
+            },
+            { preserveExistingConfig: true }
+          );
         } else if (cut.status === 'processing' && !reattachingJobIdsRef.current.has(`cut:${jId}`)) {
           reattachingJobIdsRef.current.add(`cut:${jId}`);
           setActiveJobId(jId);
-          upsertLocalJobState({
-            id: jId,
-            createdAt: jobCreatedAt,
-            status: 'processing',
-            progress: Math.min(97, Math.max(36, 36 + Math.round((cut.progress || 0) * 0.6))),
-            stepLabel: cut.stepLabel || 'Melanjutkan pemotongan latar belakang...',
-            config: cfg,
-            metadata: {
-              title: jobTitle,
-              duration: cut.durationSec || 0,
-              width: cut.width || 720,
-              height: cut.height || 1280,
-              hasAudio: true,
-              audioChannels: 2,
-              estimatedSegments: cut.estimatedSegments || 1,
+          upsertLocalJobState(
+            {
+              id: jId,
+              createdAt: jobCreatedAt,
+              status: 'processing',
+              progress: Math.min(97, Math.max(36, 36 + Math.round((cut.progress || 0) * 0.6))),
+              stepLabel: cut.stepLabel || 'Melanjutkan pemotongan latar belakang...',
+              config: cfg,
+              metadata: {
+                title: jobTitle,
+                duration: cut.durationSec || 0,
+                width: cut.width || 720,
+                height: cut.height || 1280,
+                hasAudio: true,
+                audioChannels: 2,
+                estimatedSegments: cut.estimatedSegments || 1,
+              },
+              segments: segs,
             },
-            segments: segs,
-          });
+            { preserveExistingConfig: true }
+          );
 
           void pollNativeCutJobUntilDone({
             jobId: jId,
@@ -1852,11 +1893,16 @@ export default function App() {
 
     const pollOnce = async () => {
       try {
-        const resp = await fetch(apiUrl(`/api/jobs/${activeJob.id}`), {
-          headers: { Authorization: `Bearer ${activeStudioBearer}` },
-        });
+        const resp = await resilientJsonFetch(
+          apiUrl(`/api/jobs/${activeJob.id}`),
+          {
+            headers: { Authorization: `Bearer ${activeStudioBearer}` },
+          },
+          3
+        );
         if (!resp.ok) return;
-        const data = (await resp.json()) as { job: VideoJob };
+        const data = await parseJsonSafe<{ job: VideoJob }>(resp);
+        if (!data?.job) return;
         setJobs((prev) => {
           const exists = prev.some((item) => item.id === data.job.id);
           if (!exists) return [data.job, ...prev];
@@ -1898,29 +1944,37 @@ export default function App() {
         ? apiUrl('/api/probe-facebook')
         : licenseUrl('/api/probe-facebook');
       let usedToken = activeStudioBearer;
-      let resp = await fetch(probeEndpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${usedToken}`,
-          ...(licenseToken ? { 'X-License-Token': licenseToken } : {}),
-          ...(adminToken && !licenseToken ? { 'X-Admin-Token': adminToken } : {}),
+      let resp = await resilientJsonFetch(
+        probeEndpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${usedToken}`,
+            ...(licenseToken ? { 'X-License-Token': licenseToken } : {}),
+            ...(adminToken && !licenseToken ? { 'X-Admin-Token': adminToken } : {}),
+          },
+          body: JSON.stringify({ url: facebookUrl.trim() }),
         },
-        body: JSON.stringify({ url: facebookUrl.trim() }),
-      });
+        3
+      );
       if (resp.status === 401 && licenseToken) {
         const renewed = await silentlyRenewLicenseToken();
         if (renewed) {
           usedToken = renewed;
-          resp = await fetch(probeEndpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${renewed}`,
-              'X-License-Token': renewed,
+          resp = await resilientJsonFetch(
+            probeEndpoint,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${renewed}`,
+                'X-License-Token': renewed,
+              },
+              body: JSON.stringify({ url: facebookUrl.trim() }),
             },
-            body: JSON.stringify({ url: facebookUrl.trim() }),
-          });
+            3
+          );
         }
       }
       if (resp.status === 401 && licenseToken) {
@@ -2029,18 +2083,8 @@ export default function App() {
           : async () => undefined;
 
         try {
-          const fetchWithBgRetry = async (url: string, init: RequestInit): Promise<Response> => {
-            let lastErr: unknown;
-            for (let attempt = 0; attempt < 6; attempt++) {
-              try {
-                return await fetch(url, init);
-              } catch (err) {
-                lastErr = err;
-                await new Promise<void>((r) => window.setTimeout(r, Math.min(3500, 700 * (attempt + 1))));
-              }
-            }
-            throw lastErr;
-          };
+          const fetchWithBgRetry = async (url: string, init: RequestInit): Promise<Response> =>
+            resilientJsonFetch(url, init, 6);
 
           let currentLicenseToken = licenseToken;
           if (currentLicenseToken) {
@@ -2398,12 +2442,16 @@ export default function App() {
         formData.append('watermarkLogo', watermarkLogoFile);
       }
 
-      const resp = await fetch(apiUrl('/api/jobs'), {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${activeStudioBearer}` },
-        body: formData,
-      });
-      const data = (await resp.json()) as { job?: VideoJob; error?: string };
+      const resp = await resilientJsonFetch(
+        apiUrl('/api/jobs'),
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${activeStudioBearer}` },
+          body: formData,
+        },
+        2
+      );
+      const data = await parseJsonSafe<{ job?: VideoJob; error?: string }>(resp);
       if (!resp.ok || !data.job) {
         setSubmitError(data.error || 'Gagal memulai pemrosesan video.');
         return;
@@ -2455,10 +2503,21 @@ export default function App() {
         return;
       }
       try {
-        await fetch(apiUrl(`/api/jobs/${jobId}`), {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${activeStudioBearer}` },
-        });
+        const resp = await resilientJsonFetch(
+          apiUrl(`/api/jobs/${jobId}`),
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${activeStudioBearer}` },
+          },
+          3
+        );
+        if (!resp.ok) {
+          const errData = await parseJsonSafe<{ error?: string }>(resp).catch(() => ({
+            error: undefined,
+          }));
+          setDownloadError(errData.error || 'Gagal menghapus riwayat video dari server.');
+          return;
+        }
         setJobs((prev) => prev.filter((j) => j.id !== jobId));
         clearUploadedMarksForJob();
         if (activeJobId === jobId) {
@@ -2466,8 +2525,12 @@ export default function App() {
           setSelectedSegmentIndex(null);
         }
         setDownloadNotice('Riwayat video berhasil dihapus.');
-      } catch {
-        // ignore
+      } catch (err) {
+        setDownloadError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Gagal menghapus riwayat video. Periksa koneksi jaringan Anda.'
+        );
       }
     },
     [activeJobId, activeStudioBearer]
@@ -2755,8 +2818,17 @@ export default function App() {
     setSubmitError(null);
     setProbeError(null);
     setActiveJobId(null);
+    if (job.config.sourceType === 'upload' && !videoFile && !nativePickedVideo) {
+      setDownloadNotice(
+        'Pengaturan job dipulihkan. Pilih ulang file video lokal Anda lalu klik Proses & Potong Video.'
+      );
+    } else if (job.config.sourceType === 'facebook') {
+      setDownloadNotice(
+        'Pengaturan & tautan Facebook dipulihkan. Klik Proses & Potong Video untuk mengulang.'
+      );
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  }, [nativePickedVideo, videoFile]);
 
   const handlePasteFacebookUrl = useCallback(async () => {
     setProbeError(null);
@@ -2840,12 +2912,12 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Top Bar Contract: clean 3-zone sticky navigation */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90 shadow-2xs">
-        <div className="max-w-[1320px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-[1320px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
           <div
             onClick={handleBrandSecretTap}
             className="flex items-center gap-2.5 whitespace-nowrap shrink-0 select-none cursor-default"
           >
-            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-2xs">
+            <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-2xs">
               <Film className="w-4 h-4 text-blue-400" />
             </div>
             <span className="font-display text-lg font-bold tracking-tight text-slate-900">
@@ -2857,31 +2929,31 @@ export default function App() {
             <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
               <a
                 href="#studio"
-                className="text-slate-900 font-semibold hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[40px] flex items-center text-slate-900 font-semibold hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
               >
                 Studio Video
               </a>
               <a
                 href="#segmen"
-                className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[40px] flex items-center hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
               >
                 Daftar Segmen
               </a>
               <a
                 href="#riwayat"
-                className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[40px] flex items-center hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
               >
                 Riwayat Video
               </a>
             </nav>
           ) : (
-            <span className="hidden md:inline text-xs font-medium text-slate-500">
+            <span className="hidden md:inline text-xs font-medium text-slate-600">
               Powered by{' '}
               <a
                 href="https://limopancer.com"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-slate-800 hover:underline font-semibold"
+                className="text-slate-900 hover:underline font-semibold"
               >
                 limopancer.com
               </a>
@@ -2894,7 +2966,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setViewMode('studio')}
-                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer rc-btn-press"
               >
                 Kembali ke Studio
               </button>
@@ -2902,7 +2974,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleResetStudio}
-                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer rc-btn-press"
               >
                 Proses Video Baru
               </button>
@@ -2937,26 +3009,17 @@ export default function App() {
           />
         </main>
       ) : (
-      <main id="studio" className="flex-1 max-w-[1320px] w-full mx-auto px-6 py-8 rc-animate-in">
+      <main id="studio" className="flex-1 max-w-[1320px] w-full mx-auto px-4 sm:px-6 pt-6 sm:pt-8 pb-24 md:pb-10 rc-animate-in">
         {/* Page Heading */}
         <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-xs font-medium text-slate-500 mb-1.5 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span>ReelsCutter · Powered by</span>
-              <a
-                href="https://limopancer.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-blue-600 hover:underline font-semibold"
-              >
-                limopancer.com
-              </a>
+            <p className="text-xs font-semibold text-blue-700 mb-1.5 tracking-tight">
+              Studio Pemrosesan Video · MP4 H.264
             </p>
             <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 max-w-2xl [text-wrap:balance]">
               Unduh &amp; Potong Video Reels Facebook
             </h1>
-            <p className="mt-2 text-sm sm:text-base text-slate-600 max-w-2xl">
+            <p className="mt-2 text-sm sm:text-base text-slate-600 max-w-2xl leading-relaxed">
               Potong video otomatis per 15 menit, bisukan backsound agar percakapan jernih, sematkan
               judul &amp; penanda part di video, serta watermark hak cipta.
             </p>
@@ -3181,7 +3244,7 @@ export default function App() {
                           setProbeError(null);
                         }}
                         placeholder="https://www.facebook.com/reel/..."
-                        className="w-full pl-3.5 pr-8 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                        className="w-full min-h-[44px] pl-3.5 pr-10 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-500 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
                       />
                       {facebookUrl && (
                         <button
@@ -3192,9 +3255,9 @@ export default function App() {
                             setFbPreview(null);
                             setProbeError(null);
                           }}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                          className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-500 hover:text-slate-800 cursor-pointer"
                         >
-                          <X className="w-3.5 h-3.5" />
+                          <X className="w-4 h-4" />
                         </button>
                       )}
                     </div>
@@ -3202,16 +3265,23 @@ export default function App() {
                       type="button"
                       onClick={handleProbeFacebook}
                       disabled={probingFb}
-                      className="px-3.5 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200/70 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      className="min-h-[44px] px-3.5 py-2.5 text-xs font-semibold text-slate-800 bg-slate-100 border border-slate-300 rounded-lg hover:bg-slate-200/70 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                     >
                       {probingFb ? 'Memeriksa...' : 'Cek Link'}
                     </button>
                   </div>
-                  <p className="text-xs text-slate-500">
-                    Mendukung tautan <span className="font-mono">facebook.com/reel</span>,{' '}
-                    <span className="font-mono">fb.watch</span>, dan{' '}
-                    <span className="font-mono">facebook.com/watch</span>.
-                  </p>
+                  <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                    <span className="font-medium text-slate-700">Format didukung:</span>
+                    <span className="font-mono px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-800">
+                      facebook.com/reel
+                    </span>
+                    <span className="font-mono px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-800">
+                      fb.watch
+                    </span>
+                    <span className="font-mono px-1.5 py-0.5 bg-white border border-slate-200 rounded text-slate-800">
+                      facebook.com/watch
+                    </span>
+                  </div>
 
                   {probingFb && (
                     <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800 flex items-center gap-2.5">
@@ -3297,22 +3367,39 @@ export default function App() {
                     </span>
                   </button>
                   {isCapacitorNative() && !nativePickedVideo && !videoFile && (
-                    <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
-                      <Cpu className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span>
-                        Pemilihan file langsung membaca video tanpa salin Base64 agar anti-force close.
-                      </span>
-                    </p>
+                    <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl text-xs text-emerald-950 flex items-start gap-2.5">
+                      <Cpu className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-semibold text-emerald-950">Mode Baca Langsung Anti-Force Close</p>
+                        <p className="text-[11px] text-emerald-900 mt-0.5 leading-relaxed">
+                          File video besar 2 GB+ dibaca langsung dari memori HP tanpa salin Base64 ke RAM.
+                        </p>
+                      </div>
+                    </div>
                   )}
                 </div>
               )}
 
               {sourceType === 'demo' && (
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 leading-relaxed">
-                  Menghasilkan video simulasi vertikal (<span className="font-mono">720×1280</span>)
-                  berdurasi 36 detik dengan trek suara percakapan di kanal tengah dan musik
-                  backsound stereo, untuk langsung menguji fitur potong otomatis, mute backsound,
-                  dan watermark hak cipta.
+                <div className="border border-slate-200 rounded-xl bg-slate-50 overflow-hidden">
+                  <div className="grid grid-cols-3 divide-x divide-slate-200 border-b border-slate-200 bg-white text-center py-2 px-2">
+                    <div>
+                      <div className="text-[10px] font-medium text-slate-500">Resolusi</div>
+                      <div className="text-xs font-mono font-semibold text-slate-900">720×1280</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-medium text-slate-500">Durasi Uji</div>
+                      <div className="text-xs font-mono font-semibold text-slate-900">36 Detik</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-medium text-slate-500">Audio &amp; Teks</div>
+                      <div className="text-xs font-semibold text-slate-900">Vokal + Musik</div>
+                    </div>
+                  </div>
+                  <p className="p-3 text-xs text-slate-700 leading-relaxed">
+                    Menghasilkan video simulasi vertikal dengan percakapan di kanal tengah dan musik
+                    stereo untuk langsung menguji auto cut, mute backsound, serta watermark.
+                  </p>
                 </div>
               )}
             </div>
@@ -3515,7 +3602,7 @@ export default function App() {
                       value={watermarkText}
                       onChange={(e) => setWatermarkText(e.target.value)}
                       placeholder="@NamaAkunAnda · Hak Cipta"
-                      className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                      className="w-full min-h-[42px] px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-500 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
                     />
                   </div>
 
@@ -3648,17 +3735,30 @@ export default function App() {
                         ? extractCleanBaseTitle(fbPreview.title)
                         : 'Contoh: Wanita Pembasmi Preman'
                     }
-                    className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                    className="w-full min-h-[42px] px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-500 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
                   />
                 </div>
               )}
 
               {isCapacitorNative() && !hasVideoBackendServer() && (
-                <p className="mt-3 text-[11px] text-slate-500 leading-relaxed">
-                  Catatan APK: Video Facebook &amp; video panjang (&gt; 3 menit) dipotong dengan mode
-                  cepat tanpa render ulang agar durasi jam-jaman tetap utuh di latar belakang; watermark,
-                  overlay judul, dan isolasi vokal hanya dirender pada video lokal pendek (&le; 3 menit).
-                </p>
+                <div className="mt-4 border border-slate-200 bg-slate-50 rounded-xl divide-y divide-slate-200 text-xs">
+                  <div className="px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="mt-0.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-semibold text-[10px] shrink-0">
+                      Link FB / &gt;3m
+                    </span>
+                    <p className="text-slate-700 leading-relaxed">
+                      Dipotong cepat tanpa render ulang di latar belakang agar durasi panjang tetap utuh dan bebas force close.
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-2.5 flex items-start gap-2.5">
+                    <span className="mt-0.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-800 font-semibold text-[10px] shrink-0">
+                      Lokal &le;3m
+                    </span>
+                    <p className="text-slate-700 leading-relaxed">
+                      Merender penuh watermark, overlay judul part, dan isolasi vokal langsung di perangkat.
+                    </p>
+                  </div>
+                </div>
               )}
             </div>
 
@@ -3707,7 +3807,7 @@ export default function App() {
                     {bgStatus?.serviceRunning || termuxBgPref ? (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                     ) : (
-                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                     )}
                     <span>
                       {bgStatus?.serviceRunning
@@ -3826,7 +3926,7 @@ export default function App() {
                   <h2 className="font-display text-sm font-semibold text-slate-100 truncate">
                     {activeJob?.metadata?.title || 'Monitor Pratinjau & Output Video'}
                   </h2>
-                  <p className="text-xs text-slate-400 mt-0.5 truncate tabular-nums">
+                  <p className="text-xs text-slate-300 mt-0.5 truncate tabular-nums">
                     {activeJob
                       ? [
                           activeJob.metadata?.duration
@@ -4041,10 +4141,10 @@ export default function App() {
                       <div className="w-12 h-12 rounded-xl bg-slate-800/90 border border-slate-700 flex items-center justify-center mx-auto mb-3">
                         <FileAudio className="w-5 h-5 text-blue-400" />
                       </div>
-                      <p className="text-sm font-medium text-slate-200">
+                      <p className="text-sm font-medium text-slate-100">
                         Pratinjau Penanda Part &amp; Watermark Video
                       </p>
-                      <p className="text-xs text-slate-400 mt-1">
+                      <p className="text-xs text-slate-300 mt-1">
                         Penanda Part otomatis dan watermark hak cipta akan disematkan di setiap
                         potongan video hasil render.
                       </p>
@@ -4160,7 +4260,8 @@ export default function App() {
                           </button>
                         ) : (
                           <a
-                            href={activeJob.zipDownloadUrl}
+                            href={apiUrl(activeJob.zipDownloadUrl)}
+                            download
                             className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                           >
                             <FolderArchive className="w-3.5 h-3.5" />
@@ -4551,7 +4652,7 @@ export default function App() {
                                 type="button"
                                 aria-label={`Hapus Part ${seg.index}`}
                                 onClick={() => void handleDeleteSegment(activeJob.id, seg)}
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
+                                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -4685,7 +4786,7 @@ export default function App() {
                                   <div>
                                     {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
                                   </div>
-                                  <div className="text-[11px] text-slate-400 mt-0.5">
+                                  <div className="text-[11px] text-slate-500 mt-0.5">
                                     {formatDuration(seg.duration)}
                                   </div>
                                 </td>
@@ -4702,7 +4803,7 @@ export default function App() {
                                       {isUploaded ? (
                                         <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                       ) : (
-                                        <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                        <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                                       )}
                                       <span>
                                         {isUploaded ? 'Sudah Upload' : 'Belum Upload'}
@@ -4930,7 +5031,7 @@ export default function App() {
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1">
-                        <HardDrive className="w-3 h-3 text-slate-400" />
+                        <HardDrive className="w-3 h-3 text-slate-500" />
                         <span>{formatBytes(totalStorageAll)} tersimpan</span>
                       </span>
                     </p>
@@ -5073,20 +5174,20 @@ export default function App() {
                   </div>
 
                   <div className="relative w-full sm:w-64">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
                       value={historySearch}
                       onChange={(e) => setHistorySearch(e.target.value)}
                       placeholder="Cari judul video atau part..."
-                      className="w-full pl-8 pr-8 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                      className="w-full min-h-[40px] pl-8 pr-9 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-500 focus:outline-none focus:border-blue-600"
                     />
                     {historySearch && (
                       <button
                         type="button"
                         aria-label="Hapus pencarian"
                         onClick={() => setHistorySearch('')}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-500 hover:text-slate-800 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -5156,7 +5257,7 @@ export default function App() {
                                   type="button"
                                   aria-label="Hapus riwayat video"
                                   onClick={() => void handleDeleteJob(job.id)}
-                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
+                                  className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
                                 >
                                   <Trash2 className="w-4 h-4" />
                                 </button>
@@ -5340,7 +5441,7 @@ export default function App() {
                                           >
                                             {upCount}/{job.segments.length} part
                                           </span>
-                                          <span className="text-[11px] text-slate-400">
+                                          <span className="text-[11px] text-slate-500">
                                             {Math.round((upCount / job.segments.length) * 100)}%
                                           </span>
                                         </div>
@@ -5354,7 +5455,7 @@ export default function App() {
                                         </div>
                                       </div>
                                     ) : (
-                                      <span className="text-xs text-slate-400">—</span>
+                                      <span className="text-xs text-slate-500">—</span>
                                     )}
                                   </td>
                                   <td className="py-3 px-4 whitespace-nowrap text-xs font-medium">
@@ -5423,7 +5524,7 @@ export default function App() {
                                         type="button"
                                         aria-label="Hapus riwayat"
                                         onClick={() => void handleDeleteJob(job.id)}
-                                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                                        className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
                                       >
                                         <Trash2 className="w-4 h-4" />
                                       </button>
@@ -5476,7 +5577,7 @@ export default function App() {
                               type="button"
                               aria-label={`Hapus Part ${seg.index}`}
                               onClick={() => void handleDeleteSegment(job.id, seg)}
-                              className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
+                              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -5540,7 +5641,7 @@ export default function App() {
                                 <div>
                                   {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
                                 </div>
-                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                <div className="text-[11px] text-slate-500 mt-0.5">
                                   {formatBytes(seg.sizeBytes)}
                                 </div>
                               </td>
@@ -5554,7 +5655,7 @@ export default function App() {
                                     {isUploaded ? (
                                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                     ) : (
-                                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                      <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                                     )}
                                     <span>{isUploaded ? 'Sudah Upload' : 'Belum Upload'}</span>
                                   </span>
@@ -5632,7 +5733,7 @@ export default function App() {
                                     type="button"
                                     aria-label={`Hapus Part ${seg.index}`}
                                     onClick={() => void handleDeleteSegment(job.id, seg)}
-                                    className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                                    className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -5658,21 +5759,52 @@ export default function App() {
       </main>
       )}
 
-      <footer className="border-t border-slate-200 bg-white mt-12">
-        <div className="max-w-[1320px] mx-auto px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
+      {viewMode === 'studio' && activeStudioBearer && (
+        <nav
+          aria-label="Navigasi cepat mobile"
+          className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 py-1.5 grid grid-cols-3 gap-1 shadow-sm"
+        >
+          <a
+            href="#studio"
+            className="min-h-[44px] rounded-lg flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100"
+          >
+            <Scissors className="w-4 h-4 text-blue-600" />
+            <span>Studio</span>
+          </a>
+          <a
+            href="#segmen"
+            className="min-h-[44px] rounded-lg flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100"
+          >
+            <Film className="w-4 h-4 text-blue-600" />
+            <span>
+              Segmen{activeJob?.segments.length ? ` (${activeJob.segments.length})` : ''}
+            </span>
+          </a>
+          <a
+            href="#riwayat"
+            className="min-h-[44px] rounded-lg flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100"
+          >
+            <History className="w-4 h-4 text-blue-600" />
+            <span>Riwayat{jobs.length > 0 ? ` (${jobs.length})` : ''}</span>
+          </a>
+        </nav>
+      )}
+
+      <footer className="border-t border-slate-200 bg-white mt-12 pb-20 md:pb-0">
+        <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600">
           <span>
             ReelsCutter · Powered by{' '}
             <a
               href="https://limopancer.com"
               target="_blank"
               rel="noopener noreferrer"
-              className="text-slate-700 font-medium hover:underline"
+              className="text-slate-800 font-semibold hover:underline"
             >
               limopancer.com
             </a>
           </span>
           <div className="flex flex-wrap items-center gap-4 font-medium">
-            <span className="text-slate-400">Sewa Lisensi:</span>
+            <span className="text-slate-600">Sewa Lisensi:</span>
             {publicInfo.contactWhatsapp && (
               <a
                 href={publicInfo.contactWhatsapp}
@@ -5697,7 +5829,7 @@ export default function App() {
               href={publicInfo.portalUrl || 'https://limopancer.com'}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-blue-600 hover:underline"
+              className="text-blue-700 hover:underline"
             >
               limopancer.com
             </a>

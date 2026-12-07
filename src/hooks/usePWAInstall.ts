@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isCapacitorNative } from '../utils/apiBase';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -64,33 +65,53 @@ export function useOnlineStatus() {
   );
 
   useEffect(() => {
+    const isNative = isCapacitorNative();
     let offlineTimer: number | null = null;
-    const handleOnline = () => {
+    const clearOfflineTimer = () => {
       if (offlineTimer !== null) {
         window.clearTimeout(offlineTimer);
         offlineTimer = null;
       }
+    };
+    const handleOnline = () => {
+      clearOfflineTimer();
       setIsOnline(true);
     };
     const handleOffline = () => {
-      if (offlineTimer !== null) {
-        window.clearTimeout(offlineTimer);
+      // Android WebView often fires transient 'offline' events while backgrounded
+      if (isNative && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
       }
+      clearOfflineTimer();
       offlineTimer = window.setTimeout(() => {
         offlineTimer = null;
-        if (!navigator.onLine) {
+        if (
+          !navigator.onLine &&
+          (!isNative || (typeof document !== 'undefined' && document.visibilityState === 'visible'))
+        ) {
           setIsOnline(false);
         }
-      }, 2500);
+      }, isNative ? 6000 : 2500);
+    };
+    const handleForegroundCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (navigator.onLine) {
+        clearOfflineTimer();
+        setIsOnline(true);
+      }
     };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleForegroundCheck);
+    window.addEventListener('pageshow', handleForegroundCheck);
+    window.addEventListener('focus', handleForegroundCheck);
     return () => {
-      if (offlineTimer !== null) {
-        window.clearTimeout(offlineTimer);
-      }
+      clearOfflineTimer();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleForegroundCheck);
+      window.removeEventListener('pageshow', handleForegroundCheck);
+      window.removeEventListener('focus', handleForegroundCheck);
     };
   }, []);
 

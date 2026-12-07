@@ -141,6 +141,18 @@ interface CapacitorMediaSaveCutPlugin {
     durationSec?: number;
     normalized?: boolean;
   }>;
+  httpJsonRequest?: (opts: {
+    url: string;
+    method?: string;
+    body?: string;
+    bearer?: string;
+    licenseToken?: string;
+    adminToken?: string;
+  }) => Promise<{
+    status: number;
+    contentType?: string;
+    body?: string;
+  }>;
 }
 
 const MediaSaveCut = registerPlugin<CapacitorMediaSaveCutPlugin>('MediaSave');
@@ -1975,3 +1987,68 @@ export async function runBrowserLocalVideoJob(params: {
     URL.revokeObjectURL(videoUrl);
   }
 }
+
+export async function nativeJsonRequest(
+  url: string,
+  init?: RequestInit
+): Promise<Response> {
+  if (!isCapacitorNative() || typeof MediaSaveCut.httpJsonRequest !== 'function') {
+    throw new Error('Native HTTP bridge unavailable.');
+  }
+  const hdrs = new Headers(init?.headers);
+  const rawAuth = hdrs.get('Authorization') || hdrs.get('authorization') || '';
+  const bearer = rawAuth.replace(/^Bearer\s+/i, '').trim();
+  const licenseHeader = hdrs.get('X-License-Token') || hdrs.get('x-license-token') || '';
+  const adminHeader = hdrs.get('X-Admin-Token') || hdrs.get('x-admin-token') || '';
+  const method = (init?.method || 'GET').toUpperCase();
+  const body = typeof init?.body === 'string' ? init.body : '';
+
+  const res = await MediaSaveCut.httpJsonRequest({
+    url,
+    method,
+    body,
+    ...(bearer ? { bearer } : {}),
+    ...(licenseHeader ? { licenseToken: licenseHeader } : {}),
+    ...(adminHeader ? { adminToken: adminHeader } : {}),
+  });
+
+  const rawStatus = Number(res?.status || 200);
+  const validStatus = rawStatus >= 200 && rawStatus <= 599 ? rawStatus : 502;
+  const noBody = validStatus === 204 || validStatus === 304;
+  return new Response(noBody ? null : (res?.body ?? ''), {
+    status: validStatus,
+    headers: {
+      'Content-Type': res?.contentType || 'application/json',
+    },
+  });
+}
+
+export async function resilientJsonFetch(
+  url: string,
+  init?: RequestInit,
+  maxAttempts = 4
+): Promise<Response> {
+  let lastErr: unknown;
+  const attempts = Math.max(1, maxAttempts);
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (isCapacitorNative() && typeof MediaSaveCut.httpJsonRequest === 'function') {
+        try {
+          return await nativeJsonRequest(url, init);
+        } catch (nativeErr) {
+          lastErr = nativeErr;
+        }
+      }
+      if (attempt + 1 < attempts) {
+        await new Promise<void>((r) =>
+          window.setTimeout(r, Math.min(3000, 700 * (attempt + 1)))
+        );
+      }
+    }
+  }
+  throw lastErr;
+}
+

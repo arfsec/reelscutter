@@ -21,6 +21,12 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       .catch(() => {
         // ignore
       });
+  } else {
+    window.addEventListener('load', () => {
+      void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+        // ignore unsupported browser SW registration errors
+      });
+    });
   }
 }
 

@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   BatteryCharging,
   Check,
+  CheckCheck,
   CheckCircle2,
+  Clipboard,
   Clock,
   Copy,
   Cpu,
@@ -12,6 +15,8 @@ import {
   FileAudio,
   Film,
   FolderArchive,
+  HardDrive,
+  History,
   Link2,
   Loader2,
   Megaphone,
@@ -19,6 +24,7 @@ import {
   Power,
   RotateCcw,
   Scissors,
+  Search,
   ShieldCheck,
   Sparkles,
   Tag,
@@ -26,6 +32,7 @@ import {
   Type,
   Upload,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   ActiveLicenseSession,
@@ -58,6 +65,7 @@ import {
   parseJsonSafe,
 } from './utils/apiBase';
 import {
+  deleteNativeSegmentFile,
   fetchFacebookVideoFile,
   fetchFacebookVideoNative,
   getNativeBackgroundStatus,
@@ -81,6 +89,25 @@ const ACTIVE_JOB_ID_STORAGE_KEY = 'rc_active_job_id_v1';
 const PENDING_FB_JOB_STORAGE_KEY = 'rc_pending_fb_job_v1';
 const UPLOADED_SEGMENTS_STORAGE_KEY = 'rc_uploaded_segments_v1';
 const TERMUX_BG_MODE_STORAGE_KEY = 'rc_termux_bg_mode_v1';
+const SEO_PREFS_STORAGE_KEY = 'rc_seo_prefs_v1';
+
+interface StoredSeoPrefs {
+  style?: SeoStyle;
+  hashtags?: string;
+  baseTitles?: Record<string, string>;
+}
+
+function readStoredSeoPrefs(): StoredSeoPrefs {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(SEO_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as StoredSeoPrefs;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function readStoredUploadedSegments(): Record<string, string> {
   if (typeof window === 'undefined') return {};
@@ -185,7 +212,7 @@ function writeStoredLocalJobs(allJobs: VideoJob[]): void {
   try {
     const localOnly = allJobs
       .filter((j) => j.id.startsWith('local-'))
-      .slice(0, 8)
+      .slice(0, 30)
       .map((j) => ({
         ...j,
         segments: (j.segments || [])
@@ -542,6 +569,13 @@ export default function App() {
   );
   const [segmentUploadFilter, setSegmentUploadFilter] = useState<'all' | 'pending' | 'uploaded'>('all');
 
+  // Unified History & Upload Manager state
+  const [historyTab, setHistoryTab] = useState<'jobs' | 'parts'>('jobs');
+  const [historyJobFilter, setHistoryJobFilter] = useState<'all' | 'pending' | 'uploaded' | 'error'>('all');
+  const [historyPartFilter, setHistoryPartFilter] = useState<'all' | 'pending' | 'uploaded'>('all');
+  const [historySearch, setHistorySearch] = useState('');
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+
   // Termux-like native background daemon mode state
   const [termuxBgPref, setTermuxBgPref] = useState<boolean>(() => readStoredTermuxBgPref());
   const [bgStatus, setBgStatus] = useState<NativeBackgroundStatus | null>(null);
@@ -663,10 +697,35 @@ export default function App() {
     writeStoredActiveJobId(activeJobId);
   }, [activeJobId]);
 
-  // Auto-SEO & FB Reels upload helper state
-  const [seoBaseTitles, setSeoBaseTitles] = useState<Record<string, string>>({});
-  const [seoStyle, setSeoStyle] = useState<SeoStyle>('story');
-  const [seoHashtags, setSeoHashtags] = useState<string>(DEFAULT_SEO_HASHTAGS);
+  // Auto-SEO & FB Reels upload helper state (persisted so user never retypes titles/hashtags)
+  const initialSeoPrefs = useMemo(() => readStoredSeoPrefs(), []);
+  const [seoBaseTitles, setSeoBaseTitles] = useState<Record<string, string>>(
+    () => initialSeoPrefs.baseTitles || {}
+  );
+  const [seoStyle, setSeoStyle] = useState<SeoStyle>(initialSeoPrefs.style || 'story');
+  const [seoHashtags, setSeoHashtags] = useState<string>(
+    initialSeoPrefs.hashtags || DEFAULT_SEO_HASHTAGS
+  );
+
+  useEffect(() => {
+    try {
+      const trimmedTitles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(seoBaseTitles).slice(-30)) {
+        trimmedTitles[k] = v;
+      }
+      localStorage.setItem(
+        SEO_PREFS_STORAGE_KEY,
+        JSON.stringify({
+          style: seoStyle,
+          hashtags: seoHashtags,
+          baseTitles: trimmedTitles,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [seoBaseTitles, seoStyle, seoHashtags]);
+
   const [copiedSegmentKey, setCopiedSegmentKey] = useState<string | null>(null);
   const [videoPlaybackError, setVideoPlaybackError] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<{
@@ -954,7 +1013,7 @@ export default function App() {
       let offset = 0;
       let totalSize = seg.sizeBytes || 0;
       let retries = 0;
-      const MAX_RETRIES = 14;
+      const MAX_RETRIES = 30;
 
       while (true) {
         const endByte =
@@ -1035,12 +1094,14 @@ export default function App() {
             err instanceof TypeError ||
             (err instanceof Error && err.name === 'AbortError');
           if (retries <= MAX_RETRIES && (offset > 0 || isNetworkAbort)) {
-            setDownloadProgress({
-              key: keyMarker,
-              label: `Menyambung ulang unduhan (${(offset / (1024 * 1024)).toFixed(1)} MB tersimpan)...`,
-              pct: totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 10,
-            });
-            await new Promise<void>((r) => window.setTimeout(r, 850));
+            if (retries >= 3) {
+              setDownloadProgress({
+                key: keyMarker,
+                label: `Melanjutkan unduhan (${(offset / (1024 * 1024)).toFixed(1)} MB tersimpan)...`,
+                pct: totalSize > 0 ? Math.min(95, Math.round((offset / totalSize) * 95)) : 10,
+              });
+            }
+            await new Promise<void>((r) => window.setTimeout(r, 900));
             continue;
           }
           throw err;
@@ -1118,9 +1179,10 @@ export default function App() {
   );
 
   const handleUploadToFbReels = useCallback(
-    async (seg: VideoSegment, seo: GeneratedSeoOutput) => {
-      if (!activeJob) return;
-      const key = `${activeJob.id}:${seg.index}`;
+    async (seg: VideoSegment, seo: GeneratedSeoOutput, targetJobOverride?: VideoJob) => {
+      const targetJob = targetJobOverride || activeJob;
+      if (!targetJob) return;
+      const key = `${targetJob.id}:${seg.index}`;
       const uploadMarker = `upload:${key}`;
       setDownloadError(null);
       setDownloadNotice(null);
@@ -1142,7 +1204,7 @@ export default function App() {
             mimeType: mime,
             caption: seo.fullText,
           });
-          toggleSegmentUploaded(activeJob.id, seg.index, true);
+          toggleSegmentUploaded(targetJob.id, seg.index, true);
           setDownloadNotice(
             res?.launched === 'facebook-reels'
               ? `Video ${outName} langsung dibuka di Facebook Upload Reels & ditandai Sudah Upload! Judul SEO sudah disalin.`
@@ -1182,7 +1244,7 @@ export default function App() {
                 const norm = await MediaSave.normalizeMp4({
                   uri: fileUri,
                   filename: outName,
-                  jobId: activeJob.id,
+                  jobId: targetJob.id,
                 });
                 if (norm?.normalized && norm.uri) {
                   finalShareUri = norm.uri;
@@ -1197,7 +1259,7 @@ export default function App() {
                 mimeType: mime,
                 caption: seo.fullText,
               });
-              toggleSegmentUploaded(activeJob.id, seg.index, true);
+              toggleSegmentUploaded(targetJob.id, seg.index, true);
               setDownloadNotice(
                 res?.launched === 'facebook-reels'
                   ? `Video ${outName} langsung dibuka di Facebook Upload Reels & ditandai Sudah Upload! Judul SEO sudah disalin.`
@@ -1212,7 +1274,7 @@ export default function App() {
                   files: [finalShareUri],
                   dialogTitle: 'Pilih Facebook → Reels untuk Upload Video',
                 });
-                toggleSegmentUploaded(activeJob.id, seg.index, true);
+                toggleSegmentUploaded(targetJob.id, seg.index, true);
                 setDownloadNotice(
                   `Video ${outName} dikirim & ditandai Sudah Upload! Pilih ikon Facebook → Reels untuk upload.`
                 );
@@ -1238,7 +1300,7 @@ export default function App() {
             title: seo.title,
             text: seo.fullText,
           });
-          toggleSegmentUploaded(activeJob.id, seg.index, true);
+          toggleSegmentUploaded(targetJob.id, seg.index, true);
           setDownloadNotice(
             `Video ${outName} dibagikan & ditandai Sudah Upload! Tempel judul SEO jika belum terisi otomatis.`
           );
@@ -1247,12 +1309,12 @@ export default function App() {
 
         // Desktop browser fallback: auto-save MP4 first + show quick upload guide & FB Reels create button
         const savedAt = await saveBlobToUserDevice(blob, outName, uploadMarker);
-        toggleSegmentUploaded(activeJob.id, seg.index, true);
+        toggleSegmentUploaded(targetJob.id, seg.index, true);
         setDownloadNotice(
           `Video tersimpan (${savedAt}), judul SEO disalin & ditandai Sudah Upload! Klik "Buka FB Reels Web" untuk mengunggah.`
         );
         setUploadGuide({
-          jobId: activeJob.id,
+          jobId: targetJob.id,
           partIndex: seg.index,
           seoTitle: seo.title,
           fullText: seo.fullText,
@@ -1264,7 +1326,7 @@ export default function App() {
           return;
         }
         setUploadGuide({
-          jobId: activeJob.id,
+          jobId: targetJob.id,
           partIndex: seg.index,
           seoTitle: seo.title,
           fullText: seo.fullText,
@@ -1861,9 +1923,22 @@ export default function App() {
           : async () => undefined;
 
         try {
+          const fetchWithBgRetry = async (url: string, init: RequestInit): Promise<Response> => {
+            let lastErr: unknown;
+            for (let attempt = 0; attempt < 4; attempt++) {
+              try {
+                return await fetch(url, init);
+              } catch (err) {
+                lastErr = err;
+                await new Promise<void>((r) => window.setTimeout(r, 900));
+              }
+            }
+            throw lastErr;
+          };
+
           let currentLicenseToken = licenseToken;
           if (currentLicenseToken) {
-            let consumeResp = await fetch(licenseUrl('/api/license/consume'), {
+            let consumeResp = await fetchWithBgRetry(licenseUrl('/api/license/consume'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -1875,7 +1950,7 @@ export default function App() {
               const renewed = await silentlyRenewLicenseToken();
               if (renewed) {
                 currentLicenseToken = renewed;
-                consumeResp = await fetch(licenseUrl('/api/license/consume'), {
+                consumeResp = await fetchWithBgRetry(licenseUrl('/api/license/consume'), {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -1954,7 +2029,7 @@ export default function App() {
 
             try {
               const effectiveBearer = currentLicenseToken || activeStudioBearer;
-              let probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+              let probeResp = await fetchWithBgRetry(licenseUrl('/api/probe-facebook'), {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
@@ -1968,7 +2043,7 @@ export default function App() {
                 const renewed = await silentlyRenewLicenseToken();
                 if (renewed) {
                   currentLicenseToken = renewed;
-                  probeResp = await fetch(licenseUrl('/api/probe-facebook'), {
+                  probeResp = await fetchWithBgRetry(licenseUrl('/api/probe-facebook'), {
                     method: 'POST',
                     headers: {
                       'Content-Type': 'application/json',
@@ -2215,46 +2290,340 @@ export default function App() {
     }
   };
 
-  const handleDeleteJob = async (jobId: string) => {
-    if (!activeStudioBearer) return;
-    const clearUploadedMarksForJob = () => {
+  const handleDeleteJob = useCallback(
+    async (jobId: string) => {
+      if (!activeStudioBearer) return;
+      const clearUploadedMarksForJob = () => {
+        setUploadedSegmentsMap((prev) => {
+          const prefix = `${jobId}:`;
+          if (!Object.keys(prev).some((k) => k.startsWith(prefix))) return prev;
+          const next: Record<string, string> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (!k.startsWith(prefix)) next[k] = v;
+          }
+          return next;
+        });
+      };
+      if (!hasVideoBackendServer() || jobId.startsWith('local-')) {
+        if (isCapacitorNative() && MediaSave.cleanupCutJob) {
+          void MediaSave.cleanupCutJob({ jobId }).catch(() => undefined);
+        }
+        setJobs((prev) => prev.filter((j) => j.id !== jobId));
+        clearUploadedMarksForJob();
+        if (activeJobId === jobId) {
+          setActiveJobId(null);
+          setSelectedSegmentIndex(null);
+        }
+        setDownloadNotice('Riwayat video & file potongan terkait berhasil dihapus.');
+        return;
+      }
+      try {
+        await fetch(apiUrl(`/api/jobs/${jobId}`), {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${activeStudioBearer}` },
+        });
+        setJobs((prev) => prev.filter((j) => j.id !== jobId));
+        clearUploadedMarksForJob();
+        if (activeJobId === jobId) {
+          setActiveJobId(null);
+          setSelectedSegmentIndex(null);
+        }
+        setDownloadNotice('Riwayat video berhasil dihapus.');
+      } catch {
+        // ignore
+      }
+    },
+    [activeJobId, activeStudioBearer]
+  );
+
+  const handleDeleteSegment = useCallback(
+    async (jobId: string, seg: VideoSegment) => {
+      if (seg.nativeUri && isCapacitorNative()) {
+        await deleteNativeSegmentFile({
+          jobId,
+          uri: seg.nativeUri,
+          filename: seg.filename,
+        });
+      }
+      if (seg.streamUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(seg.streamUrl);
+        } catch {
+          // ignore
+        }
+      }
+
+      let removedWholeJob = false;
+      let nextPlayIndex: number | null = null;
+      setJobs((prev) => {
+        const nextJobs: VideoJob[] = [];
+        for (const j of prev) {
+          if (j.id !== jobId) {
+            nextJobs.push(j);
+            continue;
+          }
+          const remaining = j.segments.filter((s) => s.index !== seg.index);
+          if (remaining.length === 0) {
+            removedWholeJob = true;
+            if (isCapacitorNative() && MediaSave.cleanupCutJob && j.id.startsWith('local-')) {
+              void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
+            }
+            continue;
+          }
+          nextPlayIndex = remaining[0]?.index ?? null;
+          nextJobs.push({
+            ...j,
+            segments: remaining,
+            metadata: j.metadata
+              ? { ...j.metadata, estimatedSegments: remaining.length }
+              : undefined,
+          });
+        }
+        return nextJobs;
+      });
+
       setUploadedSegmentsMap((prev) => {
-        const prefix = `${jobId}:`;
-        if (!Object.keys(prev).some((k) => k.startsWith(prefix))) return prev;
-        const next: Record<string, string> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          if (!k.startsWith(prefix)) next[k] = v;
+        const key = `${jobId}:${seg.index}`;
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+
+      if (activeJobId === jobId) {
+        if (removedWholeJob) {
+          setActiveJobId(null);
+          setSelectedSegmentIndex(null);
+        } else if (selectedSegmentIndex === seg.index) {
+          setSelectedSegmentIndex(nextPlayIndex);
+        }
+      }
+      setDownloadNotice(
+        `Part ${String(seg.index).padStart(2, '0')} dihapus (${formatBytes(seg.sizeBytes)} dibebaskan).`
+      );
+    },
+    [activeJobId, selectedSegmentIndex]
+  );
+
+  const handleDeleteUploadedSegmentsForJob = useCallback(
+    async (jobId: string) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target) return;
+      const uploadedSegs = target.segments.filter((s) =>
+        Boolean(uploadedSegmentsMap[`${jobId}:${s.index}`])
+      );
+      if (uploadedSegs.length === 0) return;
+
+      for (const seg of uploadedSegs) {
+        if (seg.nativeUri && isCapacitorNative()) {
+          await deleteNativeSegmentFile({
+            jobId,
+            uri: seg.nativeUri,
+            filename: seg.filename,
+          });
+        }
+        if (seg.streamUrl.startsWith('blob:')) {
+          try {
+            URL.revokeObjectURL(seg.streamUrl);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const uploadedIdxSet = new Set(uploadedSegs.map((s) => s.index));
+      let freedBytes = uploadedSegs.reduce((sum, s) => sum + (s.sizeBytes || 0), 0);
+      let nextPlayIndex: number | null = null;
+      let removedWholeJob = false;
+
+      setJobs((prev) => {
+        const nextJobs: VideoJob[] = [];
+        for (const j of prev) {
+          if (j.id !== jobId) {
+            nextJobs.push(j);
+            continue;
+          }
+          const remaining = j.segments.filter((s) => !uploadedIdxSet.has(s.index));
+          if (remaining.length === 0) {
+            removedWholeJob = true;
+            if (isCapacitorNative() && MediaSave.cleanupCutJob && j.id.startsWith('local-')) {
+              void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
+            }
+            continue;
+          }
+          nextPlayIndex = remaining[0]?.index ?? null;
+          nextJobs.push({
+            ...j,
+            segments: remaining,
+            metadata: j.metadata
+              ? { ...j.metadata, estimatedSegments: remaining.length }
+              : undefined,
+          });
+        }
+        return nextJobs;
+      });
+
+      setUploadedSegmentsMap((prev) => {
+        const next = { ...prev };
+        for (const idx of uploadedIdxSet) {
+          delete next[`${jobId}:${idx}`];
         }
         return next;
       });
-    };
-    if (!hasVideoBackendServer() || jobId.startsWith('local-')) {
-      if (isCapacitorNative() && MediaSave.cleanupCutJob) {
-        void MediaSave.cleanupCutJob({ jobId }).catch(() => undefined);
-      }
-      setJobs((prev) => prev.filter((j) => j.id !== jobId));
-      clearUploadedMarksForJob();
+
       if (activeJobId === jobId) {
-        setActiveJobId(null);
-        setSelectedSegmentIndex(null);
+        if (removedWholeJob) {
+          setActiveJobId(null);
+          setSelectedSegmentIndex(null);
+        } else if (selectedSegmentIndex !== null && uploadedIdxSet.has(selectedSegmentIndex)) {
+          setSelectedSegmentIndex(nextPlayIndex);
+        }
       }
-      return;
-    }
-    try {
-      await fetch(apiUrl(`/api/jobs/${jobId}`), {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${activeStudioBearer}` },
+      setDownloadNotice(
+        `${uploadedSegs.length} part yang sudah upload dihapus (${formatBytes(freedBytes)} dibebaskan).`
+      );
+    },
+    [activeJobId, jobs, selectedSegmentIndex, uploadedSegmentsMap]
+  );
+
+  const handleMarkAllSegmentsForJob = useCallback(
+    (jobId: string, nextUploaded: boolean) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target || target.segments.length === 0) return;
+      const nowIso = new Date().toISOString();
+      setUploadedSegmentsMap((prev) => {
+        const next = { ...prev };
+        for (const seg of target.segments) {
+          const key = `${jobId}:${seg.index}`;
+          if (nextUploaded) {
+            next[key] = prev[key] || nowIso;
+          } else {
+            delete next[key];
+          }
+        }
+        return next;
       });
-      setJobs((prev) => prev.filter((j) => j.id !== jobId));
-      clearUploadedMarksForJob();
-      if (activeJobId === jobId) {
-        setActiveJobId(null);
-        setSelectedSegmentIndex(null);
+      setDownloadNotice(
+        nextUploaded
+          ? `Semua ${target.segments.length} part ditandai Sudah Upload.`
+          : `Status upload pada ${target.segments.length} part direset ke Belum Upload.`
+      );
+    },
+    [jobs]
+  );
+
+  const handleCleanupAllUploadedEverywhere = useCallback(async () => {
+    let totalRemoved = 0;
+    let totalFreed = 0;
+    const keysToRemove: string[] = [];
+
+    for (const j of jobs) {
+      for (const s of j.segments) {
+        const key = `${j.id}:${s.index}`;
+        if (uploadedSegmentsMap[key]) {
+          totalRemoved += 1;
+          totalFreed += s.sizeBytes || 0;
+          keysToRemove.push(key);
+          if (s.nativeUri && isCapacitorNative()) {
+            await deleteNativeSegmentFile({
+              jobId: j.id,
+              uri: s.nativeUri,
+              filename: s.filename,
+            });
+          }
+        }
       }
-    } catch {
-      // ignore
     }
-  };
+    if (totalRemoved === 0) return;
+
+    const keySet = new Set(keysToRemove);
+    setJobs((prev) => {
+      const nextJobs: VideoJob[] = [];
+      for (const j of prev) {
+        const remaining = j.segments.filter((s) => !keySet.has(`${j.id}:${s.index}`));
+        if (j.segments.length > 0 && remaining.length === 0) {
+          if (isCapacitorNative() && MediaSave.cleanupCutJob && j.id.startsWith('local-')) {
+            void MediaSave.cleanupCutJob({ jobId: j.id }).catch(() => undefined);
+          }
+          continue;
+        }
+        nextJobs.push({
+          ...j,
+          segments: remaining,
+          metadata: j.metadata
+            ? { ...j.metadata, estimatedSegments: remaining.length }
+            : undefined,
+        });
+      }
+      return nextJobs;
+    });
+
+    setUploadedSegmentsMap((prev) => {
+      const next = { ...prev };
+      for (const k of keysToRemove) {
+        delete next[k];
+      }
+      return next;
+    });
+    setDownloadNotice(
+      `Bersih! ${totalRemoved} part yang sudah diupload dihapus (${formatBytes(totalFreed)} memori dibebaskan).`
+    );
+  }, [jobs, uploadedSegmentsMap]);
+
+  const handleClearHistoryScope = useCallback(
+    async (scope: 'failed' | 'all') => {
+      const targetJobs =
+        scope === 'failed'
+          ? jobs.filter((j) => j.status === 'error')
+          : jobs.filter(
+              (j) =>
+                j.status === 'completed' ||
+                j.status === 'error'
+            );
+      if (targetJobs.length === 0) return;
+      for (const j of targetJobs) {
+        await handleDeleteJob(j.id);
+      }
+      setConfirmClearHistory(false);
+    },
+    [handleDeleteJob, jobs]
+  );
+
+  const handleRetryJob = useCallback((job: VideoJob) => {
+    setSourceType(job.config.sourceType);
+    if (job.config.sourceType === 'facebook' && job.config.facebookUrl) {
+      setFacebookUrl(job.config.facebookUrl);
+    }
+    setAutoCut(job.config.autoCut);
+    setCutIntervalSeconds(job.config.cutIntervalSeconds || 900);
+    setMuteBacksound(job.config.muteBacksound);
+    setVocalMode(job.config.vocalMode || 'standard');
+    setWatermarkEnabled(job.config.watermarkEnabled);
+    setWatermarkText(job.config.watermarkText || '');
+    setPartTitleOverlayEnabled(Boolean(job.config.partTitleOverlayEnabled));
+    setPartTitleOverlayText(job.config.partTitleOverlayText || '');
+    setSubmitError(null);
+    setProbeError(null);
+    setActiveJobId(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handlePasteFacebookUrl = useCallback(async () => {
+    setProbeError(null);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (text) {
+          setFacebookUrl(text);
+          setDownloadNotice('Link berhasil ditempel dari papan klip.');
+          return;
+        }
+      }
+      setProbeError('Papan klip kosong. Salin tautan Facebook Reels terlebih dahulu.');
+    } catch {
+      setProbeError('Izin baca clipboard dibatasi browser. Silakan tempel manual di kolom link.');
+    }
+  }, []);
 
   const handleResetStudio = () => {
     setActiveJobId(null);
@@ -2527,6 +2896,42 @@ export default function App() {
           })}
         </div>
 
+        {isCapacitorNative() &&
+          bgStatus &&
+          (!bgStatus.ignoringBatteryOptimizations || !bgStatus.notificationsGranted) && (
+            <div className="mb-6 p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 shadow-2xs rc-animate-in">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <BatteryCharging className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  <strong className="font-semibold">Wajib untuk Mode Termux Anti-Putus:</strong>{' '}
+                  Aktifkan Bebas Pembatasan Baterai agar sistem HP tidak memutus jaringan unduhan
+                  saat Anda membuka aplikasi lain.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!bgStatus.ignoringBatteryOptimizations && (
+                  <button
+                    type="button"
+                    disabled={requestingBattery}
+                    onClick={() => void handleRequestBatteryWhitelist()}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer transition-colors"
+                  >
+                    {requestingBattery ? 'Membuka...' : 'Aktifkan Bebas Baterai'}
+                  </button>
+                )}
+                {!bgStatus.notificationsGranted && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRequestBgNotifPermission()}
+                    className="px-3 py-1.5 text-xs font-semibold text-amber-900 bg-white border border-amber-300 hover:bg-amber-100/70 rounded-lg cursor-pointer transition-colors"
+                  >
+                    Izinkan Notifikasi BG
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
         {publicInfo.announcement && (
           <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3 text-xs text-amber-950 shadow-2xs rc-animate-in">
             <Megaphone className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
@@ -2600,21 +3005,47 @@ export default function App() {
 
               {sourceType === 'facebook' && (
                 <div className="space-y-3">
-                  <label htmlFor="fb-url-input" className="block text-xs font-medium text-slate-700">
-                    Tautan Reels / Video Facebook Publik
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="fb-url-input" className="block text-xs font-medium text-slate-700">
+                      Tautan Reels / Video Facebook Publik
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteFacebookUrl()}
+                      className="text-xs font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Clipboard className="w-3.5 h-3.5" />
+                      <span>Tempel Link</span>
+                    </button>
+                  </div>
                   <div className="flex gap-2">
-                    <input
-                      id="fb-url-input"
-                      type="url"
-                      value={facebookUrl}
-                      onChange={(e) => {
-                        setFacebookUrl(e.target.value);
-                        setProbeError(null);
-                      }}
-                      placeholder="https://www.facebook.com/reel/..."
-                      className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
-                    />
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        id="fb-url-input"
+                        type="url"
+                        value={facebookUrl}
+                        onChange={(e) => {
+                          setFacebookUrl(e.target.value);
+                          setProbeError(null);
+                        }}
+                        placeholder="https://www.facebook.com/reel/..."
+                        className="w-full pl-3.5 pr-8 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                      />
+                      {facebookUrl && (
+                        <button
+                          type="button"
+                          aria-label="Bersihkan link"
+                          onClick={() => {
+                            setFacebookUrl('');
+                            setFbPreview(null);
+                            setProbeError(null);
+                          }}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={handleProbeFacebook}
@@ -2746,7 +3177,7 @@ export default function App() {
               </div>
 
               {autoCut && (
-                <div className="mt-4">
+                <div className="mt-4 space-y-2.5">
                   <div className="grid grid-cols-4 gap-1.5">
                     {CUT_PRESETS.map((preset) => (
                       <button
@@ -2763,9 +3194,33 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <p className="text-xs text-slate-500 mt-2 tabular-nums">
-                    Interval aktif: <span className="font-medium text-slate-700">{cutIntervalSeconds >= 60 ? `${cutIntervalSeconds / 60} Menit` : `${cutIntervalSeconds} Detik`}</span> per bagian.
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                    <span className="tabular-nums">
+                      Interval aktif:{' '}
+                      <strong className="text-slate-900">
+                        {cutIntervalSeconds >= 60
+                          ? `${(cutIntervalSeconds / 60).toFixed(cutIntervalSeconds % 60 === 0 ? 0 : 1)} Menit`
+                          : `${cutIntervalSeconds} Detik`}
+                      </strong>{' '}
+                      per bagian
+                    </span>
+                    <label className="inline-flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Custom (menit):</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={180}
+                        value={Math.max(1, Math.round(cutIntervalSeconds / 60))}
+                        onChange={(e) => {
+                          const mins = Number(e.target.value);
+                          if (Number.isFinite(mins) && mins >= 1 && mins <= 180) {
+                            setCutIntervalSeconds(Math.round(mins * 60));
+                          }
+                        }}
+                        className="w-16 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-600"
+                      />
+                    </label>
+                  </div>
                 </div>
               )}
             </div>
@@ -3022,6 +3477,14 @@ export default function App() {
                     className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
                   />
                 </div>
+              )}
+
+              {isCapacitorNative() && !hasVideoBackendServer() && (
+                <p className="mt-3 text-[11px] text-slate-500 leading-relaxed">
+                  Catatan APK: Video Facebook &amp; video panjang (&gt; 3 menit) dipotong dengan mode
+                  cepat tanpa render ulang agar durasi jam-jaman tetap utuh di latar belakang; watermark,
+                  overlay judul, dan isolasi vokal hanya dirender pada video lokal pendek (&le; 3 menit).
+                </p>
               )}
             </div>
 
@@ -3465,82 +3928,147 @@ export default function App() {
                           const uploadedSegs = activeJob.segments.filter((s) =>
                             Boolean(uploadedSegmentsMap[`${activeJob.id}:${s.index}`])
                           ).length;
-                          return `${totalSegs} bagian · ${uploadedSegs} sudah upload · ${totalSegs - uploadedSegs} belum upload`;
+                          const totalSize = activeJob.segments.reduce(
+                            (acc, s) => acc + (s.sizeBytes || 0),
+                            0
+                          );
+                          return `${totalSegs} bagian · ${uploadedSegs} sudah upload · ${totalSegs - uploadedSegs} belum upload · ${formatBytes(totalSize)}`;
                         })()
                       : 'Potongan video otomatis per interval beserta judul SEO akan muncul di sini.'}
                   </p>
                 </div>
 
-                {activeJob?.status === 'completed' && activeJob.segments.length > 0 && (
-                  !activeJob.zipDownloadUrl ||
-                  activeJob.segments.reduce((acc, s) => acc + s.sizeBytes, 0) > 24 * 1024 * 1024 ? (
-                    <button
-                      type="button"
-                      disabled={Boolean(downloadProgress)}
-                      onClick={() => void handleDownloadAllSequentially(activeJob)}
-                      className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-                    >
-                      <FolderArchive className="w-4 h-4" />
-                      <span>Unduh Semua ({activeJob.segments.length} Video)</span>
-                    </button>
-                  ) : (
-                    <a
-                      href={activeJob.zipDownloadUrl}
-                      className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
-                    >
-                      <FolderArchive className="w-4 h-4" />
-                      <span>Unduh Semua (.ZIP)</span>
-                    </a>
-                  )
-                )}
+                {activeJob && activeJob.segments.length > 0 && (() => {
+                  const nextPendingSeg =
+                    activeJob.segments.find(
+                      (s) => !uploadedSegmentsMap[`${activeJob.id}:${s.index}`]
+                    ) || null;
+                  const nextPendingSeo = nextPendingSeg
+                    ? buildSegmentSeoTitle({
+                        baseTitle: activeBaseSeoTitle,
+                        partIndex: nextPendingSeg.index,
+                        totalParts: activeJob.segments.length,
+                        style: seoStyle,
+                        hashtags: seoHashtags,
+                      })
+                    : null;
+
+                  return (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {nextPendingSeg && nextPendingSeo && (
+                        <button
+                          type="button"
+                          disabled={Boolean(downloadProgress)}
+                          onClick={() =>
+                            void handleUploadToFbReels(nextPendingSeg, nextPendingSeo, activeJob)
+                          }
+                          className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer rc-btn-press"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>
+                            Upload Berikutnya: Part {String(nextPendingSeg.index).padStart(2, '0')}
+                          </span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
+                      {activeJob.status === 'completed' &&
+                        (!activeJob.zipDownloadUrl ||
+                        activeJob.segments.reduce((acc, s) => acc + s.sizeBytes, 0) > 24 * 1024 * 1024 ? (
+                          <button
+                            type="button"
+                            disabled={Boolean(downloadProgress)}
+                            onClick={() => void handleDownloadAllSequentially(activeJob)}
+                            className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                          >
+                            <FolderArchive className="w-3.5 h-3.5" />
+                            <span>Simpan Semua ({activeJob.segments.length})</span>
+                          </button>
+                        ) : (
+                          <a
+                            href={activeJob.zipDownloadUrl}
+                            className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                          >
+                            <FolderArchive className="w-3.5 h-3.5" />
+                            <span>Unduh .ZIP</span>
+                          </a>
+                        ))}
+                    </div>
+                  );
+                })()}
               </div>
 
-              {activeJob && activeJob.segments.length > 0 && (
-                <div className="px-6 py-2.5 border-b border-slate-200 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-                    {(
-                      [
-                        {
-                          id: 'all',
-                          label: `Semua (${activeJob.segments.length})`,
-                        },
-                        {
-                          id: 'pending',
-                          label: `Belum Upload (${
-                            activeJob.segments.filter(
-                              (s) => !uploadedSegmentsMap[`${activeJob.id}:${s.index}`]
-                            ).length
-                          })`,
-                        },
-                        {
-                          id: 'uploaded',
-                          label: `Sudah Upload (${
-                            activeJob.segments.filter((s) =>
-                              Boolean(uploadedSegmentsMap[`${activeJob.id}:${s.index}`])
-                            ).length
-                          })`,
-                        },
-                      ] as const
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setSegmentUploadFilter(tab.id)}
-                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
-                          segmentUploadFilter === tab.id
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
+              {activeJob && activeJob.segments.length > 0 && (() => {
+                const uploadedCount = activeJob.segments.filter((s) =>
+                  Boolean(uploadedSegmentsMap[`${activeJob.id}:${s.index}`])
+                ).length;
+                const pendingCount = activeJob.segments.length - uploadedCount;
+                return (
+                  <div className="px-6 py-2.5 border-b border-slate-200 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3">
+                    <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                      {(
+                        [
+                          {
+                            id: 'all',
+                            label: `Semua (${activeJob.segments.length})`,
+                          },
+                          {
+                            id: 'pending',
+                            label: `Belum Upload (${pendingCount})`,
+                          },
+                          {
+                            id: 'uploaded',
+                            label: `Sudah Upload (${uploadedCount})`,
+                          },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setSegmentUploadFilter(tab.id)}
+                          className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                            segmentUploadFilter === tab.id
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      {pendingCount > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkAllSegmentsForJob(activeJob.id, true)}
+                          className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                        >
+                          <CheckCheck className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Tandai Semua Sudah</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkAllSegmentsForJob(activeJob.id, false)}
+                          className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                        >
+                          Reset Status Upload
+                        </button>
+                      )}
+                      {uploadedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteUploadedSegmentsForJob(activeJob.id)}
+                          className="px-2.5 py-1 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Hapus Yg Sudah Upload ({uploadedCount})</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <span className="text-[11px] text-slate-500">
-                    Bagian otomatis ditandai setelah klik Upload · dapat diubah manual
-                  </span>
-                </div>
-              )}
+                );
+              })()}
 
               {(downloadProgress || downloadError || downloadNotice) && (
                 <div
@@ -3800,175 +4328,317 @@ export default function App() {
                 }
 
                 return (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
-                          <th className="py-2.5 px-6">Bagian &amp; Judul Auto-SEO</th>
-                          <th className="py-2.5 px-4">Waktu</th>
-                          <th className="py-2.5 px-4 text-right">Ukuran</th>
-                          <th className="py-2.5 px-4">Status Upload</th>
-                          <th className="py-2.5 px-6 text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 text-sm">
-                        {filteredSegments.map((seg) => {
-                          const isPlaying = activeSegment?.index === seg.index;
-                          const seo = buildSegmentSeoTitle({
-                            baseTitle: activeBaseSeoTitle,
-                            partIndex: seg.index,
-                            totalParts: activeJob.segments.length,
-                            style: seoStyle,
-                            hashtags: seoHashtags,
-                          });
-                          const segKey = `${activeJob.id}:${seg.index}`;
-                          const isCopied = copiedSegmentKey === segKey;
-                          const uploadedAtIso = uploadedSegmentsMap[segKey];
-                          const isUploaded = Boolean(uploadedAtIso);
+                  <>
+                    {/* Mobile Thumb-Friendly Segment Cards (< md) */}
+                    <div className="md:hidden divide-y divide-slate-200">
+                      {filteredSegments.map((seg) => {
+                        const isPlaying = activeSegment?.index === seg.index;
+                        const seo = buildSegmentSeoTitle({
+                          baseTitle: activeBaseSeoTitle,
+                          partIndex: seg.index,
+                          totalParts: activeJob.segments.length,
+                          style: seoStyle,
+                          hashtags: seoHashtags,
+                        });
+                        const segKey = `${activeJob.id}:${seg.index}`;
+                        const isCopied = copiedSegmentKey === segKey;
+                        const uploadedAtIso = uploadedSegmentsMap[segKey];
+                        const isUploaded = Boolean(uploadedAtIso);
 
-                          return (
-                            <tr
-                              key={seg.index}
-                              className={`transition-colors ${
-                                isPlaying
-                                  ? 'bg-blue-50/60'
-                                  : isUploaded
-                                    ? 'bg-emerald-50/45 hover:bg-emerald-50/75'
-                                    : 'hover:bg-slate-50'
-                              }`}
-                            >
-                              <td className="py-3.5 px-6 max-w-sm">
-                                <div className="font-medium text-slate-900 leading-snug">
+                        return (
+                          <div
+                            key={seg.index}
+                            className={`p-4 space-y-3 transition-colors ${
+                              isPlaying
+                                ? 'bg-blue-50/60'
+                                : isUploaded
+                                  ? 'bg-emerald-50/40'
+                                  : 'bg-white'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm font-semibold text-slate-900 leading-snug">
                                   {seo.title}
-                                </div>
-                                <div className="text-[11px] text-slate-500 mt-1 truncate">
-                                  <span className="font-mono text-slate-600">{seo.filename}</span>
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                                  <span className="font-mono">{formatDuration(seg.startTime)}–{formatDuration(seg.endTime)}</span>
                                   {' · '}
-                                  <span>{seo.hashtags}</span>
-                                </div>
-                              </td>
-                              <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                                <div>
-                                  {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
-                                </div>
-                                <div className="text-[11px] text-slate-400 mt-0.5">
-                                  {formatDuration(seg.duration)}
-                                </div>
-                              </td>
-                              <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
-                                {formatBytes(seg.sizeBytes)}
-                              </td>
-                              <td className="py-3.5 px-4 whitespace-nowrap">
-                                <div className="flex flex-col items-start gap-1">
-                                  <span
-                                    className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-                                      isUploaded ? 'text-emerald-700' : 'text-slate-600'
-                                    }`}
-                                  >
-                                    {isUploaded ? (
-                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                    ) : (
-                                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                                    )}
-                                    <span>
-                                      {isUploaded ? 'Sudah Upload' : 'Belum Upload'}
-                                    </span>
+                                  <span>{formatBytes(seg.sizeBytes)}</span>
+                                  {' · '}
+                                  <span className={isUploaded ? 'text-emerald-700 font-semibold' : 'text-slate-600 font-medium'}>
+                                    {isUploaded
+                                      ? `Sudah Upload${uploadedAtIso ? ` (${new Date(uploadedAtIso).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })})` : ''}`
+                                      : 'Belum Upload'}
                                   </span>
-                                  <div className="flex items-center gap-2 text-[11px] tabular-nums">
-                                    {isUploaded && uploadedAtIso && (
-                                      <span className="text-slate-500">
-                                        {new Date(uploadedAtIso).toLocaleTimeString('id-ID', {
-                                          hour: '2-digit',
-                                          minute: '2-digit',
-                                        })}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                aria-label={`Hapus Part ${seg.index}`}
+                                onClick={() => void handleDeleteSegment(activeJob.id, seg)}
+                                className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadProgress)}
+                                onClick={() => void handleUploadToFbReels(seg, seo, activeJob)}
+                                className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                                  isUploaded
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
+                                    : 'bg-blue-600 text-white'
+                                }`}
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>{isUploaded ? 'Upload Ulang' : 'Upload Reels'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadProgress)}
+                                onClick={() => void handleDownloadSegment(seg, seo.filename, segKey)}
+                                className="min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>
+                                  {downloadProgress?.key === segKey
+                                    ? `${downloadProgress.pct}%`
+                                    : 'Simpan Galeri'}
+                                </span>
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVideoPlaybackError(null);
+                                  setSelectedSegmentIndex(seg.index);
+                                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                                }}
+                                className={`min-h-[38px] px-2 py-1.5 text-xs font-medium rounded-lg border inline-flex items-center justify-center gap-1 cursor-pointer ${
+                                  isPlaying
+                                    ? 'bg-blue-600 border-blue-600 text-white'
+                                    : 'bg-white border-slate-200 text-slate-700'
+                                }`}
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>Putar</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
+                                className="min-h-[38px] px-2 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer"
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-emerald-600" />
+                                    <span className="text-emerald-700">Tersalin</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Judul</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleSegmentUploaded(activeJob.id, seg.index, !isUploaded)}
+                                className="min-h-[38px] px-2 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer"
+                              >
+                                {isUploaded ? 'Batal Tandai' : 'Tandai Sudah'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Desktop Table (>= md) */}
+                    <div className="hidden md:block overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                            <th className="py-2.5 px-6">Bagian &amp; Judul Auto-SEO</th>
+                            <th className="py-2.5 px-4">Waktu</th>
+                            <th className="py-2.5 px-4 text-right">Ukuran</th>
+                            <th className="py-2.5 px-4">Status Upload</th>
+                            <th className="py-2.5 px-6 text-right">Aksi</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 text-sm">
+                          {filteredSegments.map((seg) => {
+                            const isPlaying = activeSegment?.index === seg.index;
+                            const seo = buildSegmentSeoTitle({
+                              baseTitle: activeBaseSeoTitle,
+                              partIndex: seg.index,
+                              totalParts: activeJob.segments.length,
+                              style: seoStyle,
+                              hashtags: seoHashtags,
+                            });
+                            const segKey = `${activeJob.id}:${seg.index}`;
+                            const isCopied = copiedSegmentKey === segKey;
+                            const uploadedAtIso = uploadedSegmentsMap[segKey];
+                            const isUploaded = Boolean(uploadedAtIso);
+
+                            return (
+                              <tr
+                                key={seg.index}
+                                className={`transition-colors ${
+                                  isPlaying
+                                    ? 'bg-blue-50/60'
+                                    : isUploaded
+                                      ? 'bg-emerald-50/45 hover:bg-emerald-50/75'
+                                      : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <td className="py-3.5 px-6 max-w-sm">
+                                  <div className="font-medium text-slate-900 leading-snug">
+                                    {seo.title}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-1 truncate">
+                                    <span className="font-mono text-slate-600">{seo.filename}</span>
+                                    {' · '}
+                                    <span>{seo.hashtags}</span>
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                                  <div>
+                                    {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
+                                  </div>
+                                  <div className="text-[11px] text-slate-400 mt-0.5">
+                                    {formatDuration(seg.duration)}
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                                  {formatBytes(seg.sizeBytes)}
+                                </td>
+                                <td className="py-3.5 px-4 whitespace-nowrap">
+                                  <div className="flex flex-col items-start gap-1">
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                                        isUploaded ? 'text-emerald-700' : 'text-slate-600'
+                                      }`}
+                                    >
+                                      {isUploaded ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                      ) : (
+                                        <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                      )}
+                                      <span>
+                                        {isUploaded ? 'Sudah Upload' : 'Belum Upload'}
                                       </span>
-                                    )}
+                                    </span>
+                                    <div className="flex items-center gap-2 text-[11px] tabular-nums">
+                                      {isUploaded && uploadedAtIso && (
+                                        <span className="text-slate-500">
+                                          {new Date(uploadedAtIso).toLocaleTimeString('id-ID', {
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                          })}
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          toggleSegmentUploaded(activeJob.id, seg.index, !isUploaded)
+                                        }
+                                        className="text-blue-600 hover:underline font-medium cursor-pointer"
+                                      >
+                                        {isUploaded ? 'Batalkan' : 'Tandai Sudah'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-6 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        toggleSegmentUploaded(activeJob.id, seg.index, !isUploaded)
-                                      }
-                                      className="text-blue-600 hover:underline font-medium cursor-pointer"
+                                      onClick={() => {
+                                        setVideoPlaybackError(null);
+                                        setSelectedSegmentIndex(seg.index);
+                                      }}
+                                      title="Putar pratinjau segmen"
+                                      className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                                        isPlaying
+                                          ? 'bg-blue-600 border-blue-600 text-white'
+                                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                      }`}
                                     >
-                                      {isUploaded ? 'Batalkan' : 'Tandai Sudah'}
+                                      <Play className="w-3 h-3" />
+                                      <span>Putar</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
+                                      title="Salin judul SEO dan hashtag"
+                                      className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      {isCopied ? (
+                                        <>
+                                          <Check className="w-3 h-3 text-emerald-600" />
+                                          <span className="text-emerald-700">Tersalin</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" />
+                                          <span>Judul</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(downloadProgress)}
+                                      onClick={() =>
+                                        void handleDownloadSegment(seg, seo.filename, segKey)
+                                      }
+                                      title="Unduh MP4 utuh (verifikasi byte-per-byte) ke Galeri/Download"
+                                      className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Download className="w-3 h-3" />
+                                      <span>
+                                        {downloadProgress?.key === segKey
+                                          ? `${downloadProgress.pct}%`
+                                          : 'MP4'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(downloadProgress)}
+                                      onClick={() => void handleUploadToFbReels(seg, seo, activeJob)}
+                                      title="Kirim langsung video & judul SEO ke postingan Facebook Reels"
+                                      className={`px-2.5 py-1.5 text-xs font-semibold rounded-md disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                                        isUploaded
+                                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100'
+                                          : 'bg-blue-600 text-white hover:bg-blue-700'
+                                      }`}
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>{isUploaded ? 'Upload Ulang' : 'Upload'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title={`Hapus Part ${String(seg.index).padStart(2, '0')} & bebaskan penyimpanan`}
+                                      aria-label={`Hapus Part ${seg.index}`}
+                                      onClick={() => void handleDeleteSegment(activeJob.id, seg)}
+                                      className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
                                     </button>
                                   </div>
-                                </div>
-                              </td>
-                              <td className="py-3.5 px-6 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setVideoPlaybackError(null);
-                                      setSelectedSegmentIndex(seg.index);
-                                    }}
-                                    title="Putar pratinjau segmen"
-                                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors inline-flex items-center gap-1 cursor-pointer ${
-                                      isPlaying
-                                        ? 'bg-blue-600 border-blue-600 text-white'
-                                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                                    }`}
-                                  >
-                                    <Play className="w-3 h-3" />
-                                    <span>Putar</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
-                                    title="Salin judul SEO dan hashtag"
-                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    {isCopied ? (
-                                      <>
-                                        <Check className="w-3 h-3 text-emerald-600" />
-                                        <span className="text-emerald-700">Tersalin</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Copy className="w-3 h-3" />
-                                        <span>Judul</span>
-                                      </>
-                                    )}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(downloadProgress)}
-                                    onClick={() =>
-                                      void handleDownloadSegment(seg, seo.filename, segKey)
-                                    }
-                                    title="Unduh MP4 utuh (verifikasi byte-per-byte) ke Galeri/Download"
-                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <Download className="w-3 h-3" />
-                                    <span>
-                                      {downloadProgress?.key === segKey
-                                        ? `${downloadProgress.pct}%`
-                                        : 'MP4'}
-                                    </span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(downloadProgress)}
-                                    onClick={() => void handleUploadToFbReels(seg, seo)}
-                                    title="Kirim langsung video & judul SEO ke postingan Facebook Reels"
-                                    className={`px-2.5 py-1.5 text-xs font-semibold rounded-md disabled:opacity-60 transition-colors inline-flex items-center gap-1 cursor-pointer ${
-                                      isUploaded
-                                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100'
-                                        : 'bg-blue-600 text-white hover:bg-blue-700'
-                                    }`}
-                                  >
-                                    <ExternalLink className="w-3 h-3" />
-                                    <span>{isUploaded ? 'Upload Ulang' : 'Upload'}</span>
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 );
               })() : (
                 <div className="px-6 py-10 text-center">
@@ -3985,143 +4655,831 @@ export default function App() {
           </div>
         </div>
 
-        {/* Job History Section */}
+        {/* Unified History & Upload Manager Section */}
         <section
           id="riwayat"
           className="mt-10 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs"
         >
-          <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-            <div>
-              <h2 className="font-display text-base font-semibold text-slate-900">
-                Riwayat Pemrosesan Video
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Pilih riwayat untuk memutar ulang atau mengunduh segmen video yang telah dibuat.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void fetchJobs()}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Segarkan</span>
-            </button>
-          </div>
+          {(() => {
+            const totalPartsAll = jobs.reduce((acc, j) => acc + j.segments.length, 0);
+            const totalUploadedAll = jobs.reduce(
+              (acc, j) =>
+                acc +
+                j.segments.filter((s) => Boolean(uploadedSegmentsMap[`${j.id}:${s.index}`])).length,
+              0
+            );
+            const totalPendingAll = totalPartsAll - totalUploadedAll;
+            const totalStorageAll = jobs.reduce(
+              (acc, j) =>
+                acc + j.segments.reduce((sAcc, s) => sAcc + (s.sizeBytes || 0), 0),
+              0
+            );
+            const failedJobsCount = jobs.filter((j) => j.status === 'error').length;
+            const query = historySearch.trim().toLowerCase();
 
-          {jobs.length > 0 ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
-                    <th className="py-2.5 px-6">Judul / Sumber</th>
-                    <th className="py-2.5 px-4">Konfigurasi</th>
-                    <th className="py-2.5 px-4 text-right">Bagian</th>
-                    <th className="py-2.5 px-4">Status</th>
-                    <th className="py-2.5 px-6 text-right">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 text-sm">
-                  {jobs.map((job) => (
-                    <tr
-                      key={job.id}
-                      className={`transition-colors ${
-                        activeJobId === job.id ? 'bg-blue-50/50' : 'hover:bg-slate-50'
-                      }`}
+            const filteredHistoryJobs = jobs.filter((j) => {
+              const titleStr = (
+                j.metadata?.title ||
+                j.config.facebookUrl ||
+                'Video Pemrosesan'
+              ).toLowerCase();
+              if (query && !titleStr.includes(query)) return false;
+
+              const upCount = j.segments.filter((s) =>
+                Boolean(uploadedSegmentsMap[`${j.id}:${s.index}`])
+              ).length;
+              if (historyJobFilter === 'error') return j.status === 'error';
+              if (historyJobFilter === 'uploaded') {
+                return j.segments.length > 0 && upCount === j.segments.length;
+              }
+              if (historyJobFilter === 'pending') {
+                return (
+                  j.status !== 'error' &&
+                  (j.segments.length === 0 || upCount < j.segments.length)
+                );
+              }
+              return true;
+            });
+
+            const allPartEntries = jobs.flatMap((j) => {
+              const baseTitle = seoBaseTitles[j.id] ?? extractCleanBaseTitle(j.metadata?.title);
+              return j.segments.map((seg) => {
+                const segKey = `${j.id}:${seg.index}`;
+                const uploadedAtIso = uploadedSegmentsMap[segKey] || null;
+                const seo = buildSegmentSeoTitle({
+                  baseTitle,
+                  partIndex: seg.index,
+                  totalParts: j.segments.length,
+                  style: seoStyle,
+                  hashtags: seoHashtags,
+                });
+                return {
+                  job: j,
+                  seg,
+                  segKey,
+                  uploadedAtIso,
+                  isUploaded: Boolean(uploadedAtIso),
+                  seo,
+                  videoTitle: j.metadata?.title || j.config.facebookUrl || 'Video Pemrosesan',
+                };
+              });
+            });
+
+            const filteredPartEntries = allPartEntries.filter((entry) => {
+              if (historyPartFilter === 'uploaded' && !entry.isUploaded) return false;
+              if (historyPartFilter === 'pending' && entry.isUploaded) return false;
+              if (query) {
+                const hay =
+                  `${entry.videoTitle} ${entry.seo.title} ${entry.seo.filename}`.toLowerCase();
+                if (!hay.includes(query)) return false;
+              }
+              return true;
+            });
+
+            return (
+              <>
+                <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <History className="w-4 h-4 text-blue-600 shrink-0" />
+                      <h2 className="font-display text-base font-semibold text-slate-900">
+                        Riwayat Video &amp; Manager Status Upload
+                      </h2>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span>{jobs.length} video</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{totalPendingAll} part belum upload</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-emerald-700 font-medium">
+                        {totalUploadedAll} part sudah upload
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1">
+                        <HardDrive className="w-3 h-3 text-slate-400" />
+                        <span>{formatBytes(totalStorageAll)} tersimpan</span>
+                      </span>
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {totalUploadedAll > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCleanupAllUploadedEverywhere()}
+                        className="px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Hapus Yg Sudah Upload ({totalUploadedAll})</span>
+                      </button>
+                    )}
+                    {failedJobsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleClearHistoryScope('failed')}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-lg whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        Hapus Gagal ({failedJobsCount})
+                      </button>
+                    )}
+                    {jobs.length > 0 &&
+                      (confirmClearHistory ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleClearHistoryScope('all')}
+                            className="px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg whitespace-nowrap cursor-pointer"
+                          >
+                            Ya, Hapus Semua
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearHistory(false)}
+                            className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearHistory(true)}
+                          className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200/70 rounded-lg whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          Bersihkan Semua
+                        </button>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={() => void fetchJobs()}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/70 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                     >
-                      <td className="py-3 px-6 max-w-xs">
-                        <div className="font-medium text-slate-900 truncate">
-                          {job.metadata?.title ||
-                            (job.config.sourceType === 'facebook'
-                              ? job.config.facebookUrl
-                              : 'Video Pemrosesan')}
-                        </div>
-                        <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                          {new Date(job.createdAt).toLocaleTimeString('id-ID', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}{' '}
-                          · {job.config.sourceType === 'facebook' ? 'Facebook URL' : job.config.sourceType === 'demo' ? 'Simulasi Demo' : 'Upload Lokal'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-600">
-                        {[
-                          job.config.autoCut
-                            ? `Cut ${
-                                job.config.cutIntervalSeconds >= 60
-                                  ? `${job.config.cutIntervalSeconds / 60}m`
-                                  : `${job.config.cutIntervalSeconds}d`
-                              }`
-                            : 'Utuh',
-                          job.config.muteBacksound ? 'Mute Backsound' : 'Audio Asli',
-                          job.config.watermarkEnabled ? 'Watermark' : 'Polos',
-                        ].join(' · ')}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
-                        <div>{job.segments.length}</div>
-                        {job.segments.length > 0 && (() => {
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Segarkan</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* History View Mode + Filter + Search Toolbar */}
+                <div className="px-6 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                      <button
+                        type="button"
+                        onClick={() => setHistoryTab('jobs')}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                          historyTab === 'jobs'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Per Video ({jobs.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setHistoryTab('parts')}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                          historyTab === 'parts'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Semua Part ({totalPartsAll})
+                      </button>
+                    </div>
+
+                    {historyTab === 'jobs' ? (
+                      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/60 rounded-lg">
+                        {(
+                          [
+                            { id: 'all', label: 'Semua' },
+                            { id: 'pending', label: 'Belum Tuntas' },
+                            { id: 'uploaded', label: 'Tuntas Upload' },
+                            { id: 'error', label: 'Gagal' },
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setHistoryJobFilter(f.id)}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                              historyJobFilter === f.id
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/60 rounded-lg">
+                        {(
+                          [
+                            { id: 'all', label: `Semua (${totalPartsAll})` },
+                            { id: 'pending', label: `Belum Upload (${totalPendingAll})` },
+                            { id: 'uploaded', label: `Sudah Upload (${totalUploadedAll})` },
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setHistoryPartFilter(f.id)}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                              historyPartFilter === f.id
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="relative w-full sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                      placeholder="Cari judul video atau part..."
+                      className="w-full pl-8 pr-8 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                    />
+                    {historySearch && (
+                      <button
+                        type="button"
+                        aria-label="Hapus pencarian"
+                        onClick={() => setHistorySearch('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {historyTab === 'jobs' ? (
+                  filteredHistoryJobs.length > 0 ? (
+                    <>
+                      {/* Mobile Job Cards (< md) */}
+                      <div className="md:hidden divide-y divide-slate-200">
+                        {filteredHistoryJobs.map((job) => {
                           const upCount = job.segments.filter((s) =>
                             Boolean(uploadedSegmentsMap[`${job.id}:${s.index}`])
                           ).length;
+                          const jobBytes = job.segments.reduce(
+                            (sum, s) => sum + (s.sizeBytes || 0),
+                            0
+                          );
+                          const nextPending =
+                            job.segments.find((s) => !uploadedSegmentsMap[`${job.id}:${s.index}`]) ||
+                            null;
+                          const nextSeo = nextPending
+                            ? buildSegmentSeoTitle({
+                                baseTitle:
+                                  seoBaseTitles[job.id] ?? extractCleanBaseTitle(job.metadata?.title),
+                                partIndex: nextPending.index,
+                                totalParts: job.segments.length,
+                                style: seoStyle,
+                                hashtags: seoHashtags,
+                              })
+                            : null;
+
                           return (
                             <div
-                              className={`text-[11px] font-sans mt-0.5 ${
-                                upCount === job.segments.length
-                                  ? 'text-emerald-700 font-medium'
-                                  : upCount > 0
-                                    ? 'text-blue-700'
-                                    : 'text-slate-400'
+                              key={job.id}
+                              className={`p-4 space-y-3 ${
+                                activeJobId === job.id ? 'bg-blue-50/50' : 'bg-white'
                               }`}
                             >
-                              {upCount}/{job.segments.length} upload
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-sm font-semibold text-slate-900 line-clamp-2">
+                                    {job.metadata?.title ||
+                                      (job.config.sourceType === 'facebook'
+                                        ? job.config.facebookUrl
+                                        : 'Video Pemrosesan')}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                                    {new Date(job.createdAt).toLocaleString('id-ID', {
+                                      day: '2-digit',
+                                      month: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                    {' · '}
+                                    {job.config.sourceType === 'facebook'
+                                      ? 'Facebook'
+                                      : job.config.sourceType === 'demo'
+                                        ? 'Demo'
+                                        : 'Upload Lokal'}
+                                    {jobBytes > 0 ? ` · ${formatBytes(jobBytes)}` : ''}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label="Hapus riwayat video"
+                                  onClick={() => void handleDeleteJob(job.id)}
+                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+
+                              {job.segments.length > 0 && (
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between text-[11px] tabular-nums">
+                                    <span
+                                      className={
+                                        upCount === job.segments.length
+                                          ? 'text-emerald-700 font-semibold'
+                                          : 'text-slate-600 font-medium'
+                                      }
+                                    >
+                                      {upCount}/{job.segments.length} part sudah upload
+                                    </span>
+                                    <span className="text-slate-500">
+                                      {job.segments.length - upCount} sisa
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                    <div
+                                      className="h-full bg-emerald-600 transition-[width] duration-200"
+                                      style={{
+                                        width: `${Math.round((upCount / job.segments.length) * 100)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                {nextPending && nextSeo && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadProgress)}
+                                    onClick={() =>
+                                      void handleUploadToFbReels(nextPending, nextSeo, job)
+                                    }
+                                    className="flex-1 min-h-[40px] px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                    <span>
+                                      Upload Part {String(nextPending.index).padStart(2, '0')}
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveJobId(job.id);
+                                    setSelectedSegmentIndex(
+                                      nextPending?.index ?? job.segments[0]?.index ?? null
+                                    );
+                                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                                  }}
+                                  className="min-h-[40px] px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                                >
+                                  Buka ({job.segments.length} Part)
+                                </button>
+                                {upCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteUploadedSegmentsForJob(job.id)}
+                                    className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg whitespace-nowrap cursor-pointer"
+                                  >
+                                    Hapus Yg Sudah ({upCount})
+                                  </button>
+                                )}
+                                {job.status === 'error' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRetryJob(job)}
+                                    className="min-h-[40px] px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg whitespace-nowrap cursor-pointer"
+                                  >
+                                    Coba Lagi
+                                  </button>
+                                )}
+                              </div>
                             </div>
                           );
-                        })()}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-xs font-medium">
-                        {job.status === 'completed' ? (
-                          <span className="text-emerald-700">Selesai</span>
-                        ) : job.status === 'error' ? (
-                          <span className="text-red-700">Gagal</span>
-                        ) : (
-                          <span className="text-amber-700 tabular-nums">
-                            Memproses ({job.progress}%)
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-6 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveJobId(job.id);
-                              setSelectedSegmentIndex(job.segments[0]?.index ?? null);
-                              window.scrollTo({ top: 0, behavior: 'smooth' });
-                            }}
-                            className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
-                          >
-                            Buka
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Hapus riwayat"
-                            onClick={() => void handleDeleteJob(job.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-600 rounded-md cursor-pointer transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                        })}
+                      </div>
+
+                      {/* Desktop Job Table (>= md) */}
+                      <div className="hidden md:block overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                              <th className="py-2.5 px-6">Judul / Sumber</th>
+                              <th className="py-2.5 px-4">Konfigurasi</th>
+                              <th className="py-2.5 px-4 text-right">Ukuran</th>
+                              <th className="py-2.5 px-4">Progres Upload</th>
+                              <th className="py-2.5 px-4">Status</th>
+                              <th className="py-2.5 px-6 text-right">Aksi</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 text-sm">
+                            {filteredHistoryJobs.map((job) => {
+                              const upCount = job.segments.filter((s) =>
+                                Boolean(uploadedSegmentsMap[`${job.id}:${s.index}`])
+                              ).length;
+                              const jobBytes = job.segments.reduce(
+                                (sum, s) => sum + (s.sizeBytes || 0),
+                                0
+                              );
+                              const nextPending =
+                                job.segments.find(
+                                  (s) => !uploadedSegmentsMap[`${job.id}:${s.index}`]
+                                ) || null;
+                              const nextSeo = nextPending
+                                ? buildSegmentSeoTitle({
+                                    baseTitle:
+                                      seoBaseTitles[job.id] ??
+                                      extractCleanBaseTitle(job.metadata?.title),
+                                    partIndex: nextPending.index,
+                                    totalParts: job.segments.length,
+                                    style: seoStyle,
+                                    hashtags: seoHashtags,
+                                  })
+                                : null;
+
+                              return (
+                                <tr
+                                  key={job.id}
+                                  className={`transition-colors ${
+                                    activeJobId === job.id ? 'bg-blue-50/50' : 'hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <td className="py-3 px-6 max-w-xs">
+                                    <div className="font-medium text-slate-900 truncate">
+                                      {job.metadata?.title ||
+                                        (job.config.sourceType === 'facebook'
+                                          ? job.config.facebookUrl
+                                          : 'Video Pemrosesan')}
+                                    </div>
+                                    <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                                      {new Date(job.createdAt).toLocaleString('id-ID', {
+                                        day: '2-digit',
+                                        month: 'short',
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })}{' '}
+                                      ·{' '}
+                                      {job.config.sourceType === 'facebook'
+                                        ? 'Facebook URL'
+                                        : job.config.sourceType === 'demo'
+                                          ? 'Simulasi Demo'
+                                          : 'Upload Lokal'}
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-4 text-xs text-slate-600">
+                                    {[
+                                      job.config.autoCut
+                                        ? `Cut ${
+                                            job.config.cutIntervalSeconds >= 60
+                                              ? `${job.config.cutIntervalSeconds / 60}m`
+                                              : `${job.config.cutIntervalSeconds}d`
+                                          }`
+                                        : 'Utuh',
+                                      job.config.muteBacksound ? 'Mute Backsound' : 'Audio Asli',
+                                      job.config.watermarkEnabled ? 'Watermark' : 'Polos',
+                                    ].join(' · ')}
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
+                                    {jobBytes > 0 ? formatBytes(jobBytes) : '—'}
+                                  </td>
+                                  <td className="py-3 px-4 whitespace-nowrap tabular-nums">
+                                    {job.segments.length > 0 ? (
+                                      <div className="w-32 space-y-1">
+                                        <div className="flex items-center justify-between text-xs">
+                                          <span
+                                            className={
+                                              upCount === job.segments.length
+                                                ? 'text-emerald-700 font-semibold'
+                                                : upCount > 0
+                                                  ? 'text-blue-700 font-medium'
+                                                  : 'text-slate-600'
+                                            }
+                                          >
+                                            {upCount}/{job.segments.length} part
+                                          </span>
+                                          <span className="text-[11px] text-slate-400">
+                                            {Math.round((upCount / job.segments.length) * 100)}%
+                                          </span>
+                                        </div>
+                                        <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                          <div
+                                            className="h-full bg-emerald-600 transition-[width] duration-200"
+                                            style={{
+                                              width: `${Math.round((upCount / job.segments.length) * 100)}%`,
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <span className="text-xs text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-4 whitespace-nowrap text-xs font-medium">
+                                    {job.status === 'completed' ? (
+                                      <span className="text-emerald-700">Selesai</span>
+                                    ) : job.status === 'error' ? (
+                                      <span className="text-red-700">Gagal</span>
+                                    ) : (
+                                      <span className="text-amber-700 tabular-nums">
+                                        Memproses ({job.progress}%)
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-6 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      {nextPending && nextSeo && (
+                                        <button
+                                          type="button"
+                                          disabled={Boolean(downloadProgress)}
+                                          onClick={() =>
+                                            void handleUploadToFbReels(nextPending, nextSeo, job)
+                                          }
+                                          className="px-2.5 py-1.5 text-xs font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                          <ExternalLink className="w-3 h-3" />
+                                          <span>
+                                            Upload Part {String(nextPending.index).padStart(2, '0')}
+                                          </span>
+                                        </button>
+                                      )}
+                                      {upCount > 0 && (
+                                        <button
+                                          type="button"
+                                          title="Hapus part yang sudah diupload pada video ini"
+                                          onClick={() =>
+                                            void handleDeleteUploadedSegmentsForJob(job.id)
+                                          }
+                                          className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 cursor-pointer"
+                                        >
+                                          Hapus Sudah ({upCount})
+                                        </button>
+                                      )}
+                                      {job.status === 'error' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRetryJob(job)}
+                                          className="px-2.5 py-1.5 text-xs font-semibold rounded-md border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 cursor-pointer"
+                                        >
+                                          Coba Lagi
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setActiveJobId(job.id);
+                                          setSelectedSegmentIndex(
+                                            nextPending?.index ?? job.segments[0]?.index ?? null
+                                          );
+                                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                                        }}
+                                        className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+                                      >
+                                        Buka
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-label="Hapus riwayat"
+                                        onClick={() => void handleDeleteJob(job.id)}
+                                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="px-6 py-10 text-center text-xs text-slate-500">
+                      {jobs.length === 0
+                        ? 'Riwayat pemrosesan video masih kosong.'
+                        : 'Tidak ada video yang cocok dengan filter atau kata kunci pencarian.'}
+                    </div>
+                  )
+                ) : filteredPartEntries.length > 0 ? (
+                  <>
+                    {/* Cross-Video All Parts List — Mobile Cards (< md) */}
+                    <div className="md:hidden divide-y divide-slate-200">
+                      {filteredPartEntries.map(({ job, seg, segKey, uploadedAtIso, isUploaded, seo, videoTitle }) => (
+                        <div
+                          key={segKey}
+                          className={`p-4 space-y-2.5 ${
+                            isUploaded ? 'bg-emerald-50/40' : 'bg-white'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs text-slate-500 truncate">{videoTitle}</p>
+                              <p className="text-sm font-semibold text-slate-900 mt-0.5 leading-snug">
+                                {seo.title}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                                <span className="font-mono">{formatDuration(seg.startTime)}–{formatDuration(seg.endTime)}</span>
+                                {' · '}
+                                <span>{formatBytes(seg.sizeBytes)}</span>
+                                {' · '}
+                                <span className={isUploaded ? 'text-emerald-700 font-semibold' : 'text-slate-600 font-medium'}>
+                                  {isUploaded
+                                    ? `Sudah Upload${uploadedAtIso ? ` (${new Date(uploadedAtIso).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })})` : ''}`
+                                    : 'Belum Upload'}
+                                </span>
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`Hapus Part ${seg.index}`}
+                              onClick={() => void handleDeleteSegment(job.id, seg)}
+                              className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 bg-white cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(downloadProgress)}
+                              onClick={() => void handleUploadToFbReels(seg, seo, job)}
+                              className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                                isUploaded
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
+                                  : 'bg-blue-600 text-white'
+                              }`}
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>{isUploaded ? 'Upload Ulang' : 'Upload Reels'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => toggleSegmentUploaded(job.id, seg.index, !isUploaded)}
+                              className="min-h-[40px] px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 cursor-pointer"
+                            >
+                              {isUploaded ? 'Tandai Belum' : 'Tandai Sudah'}
+                            </button>
+                          </div>
                         </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="px-6 py-8 text-center text-xs text-slate-500">
-              Riwayat pemrosesan video masih kosong.
-            </div>
-          )}
+                      ))}
+                    </div>
+
+                    {/* Cross-Video All Parts Table (>= md) */}
+                    <div className="hidden md:block overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[12px] font-semibold text-slate-600">
+                            <th className="py-2.5 px-6">Part &amp; Judul Video</th>
+                            <th className="py-2.5 px-4">Waktu / Ukuran</th>
+                            <th className="py-2.5 px-4">Status Upload</th>
+                            <th className="py-2.5 px-6 text-right">Aksi Cepat</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 text-sm">
+                          {filteredPartEntries.map(({ job, seg, segKey, uploadedAtIso, isUploaded, seo, videoTitle }) => (
+                            <tr
+                              key={segKey}
+                              className={`transition-colors ${
+                                isUploaded ? 'bg-emerald-50/40 hover:bg-emerald-50/70' : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <td className="py-3 px-6 max-w-md">
+                                <div className="text-[11px] text-slate-500 truncate">{videoTitle}</div>
+                                <div className="font-medium text-slate-900 leading-snug mt-0.5">
+                                  {seo.title}
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                                  {seo.filename}
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                                <div>
+                                  {formatDuration(seg.startTime)} – {formatDuration(seg.endTime)}
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  {formatBytes(seg.sizeBytes)}
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 whitespace-nowrap text-xs">
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 font-semibold ${
+                                      isUploaded ? 'text-emerald-700' : 'text-slate-600'
+                                    }`}
+                                  >
+                                    {isUploaded ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    ) : (
+                                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                    )}
+                                    <span>{isUploaded ? 'Sudah Upload' : 'Belum Upload'}</span>
+                                  </span>
+                                  <div className="flex items-center gap-2 text-[11px] tabular-nums">
+                                    {isUploaded && uploadedAtIso && (
+                                      <span className="text-slate-500">
+                                        {new Date(uploadedAtIso).toLocaleString('id-ID', {
+                                          day: '2-digit',
+                                          month: 'short',
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        })}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleSegmentUploaded(job.id, seg.index, !isUploaded)}
+                                      className="text-blue-600 hover:underline font-medium cursor-pointer"
+                                    >
+                                      {isUploaded ? 'Batalkan' : 'Tandai Sudah'}
+                                    </button>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-3 px-6 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveJobId(job.id);
+                                      setSelectedSegmentIndex(seg.index);
+                                      setVideoPlaybackError(null);
+                                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                                    }}
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Play className="w-3 h-3" />
+                                    <span>Putar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void copyTextToClipboard(seo.fullText, segKey)}
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {copiedSegmentKey === segKey ? (
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                    <span>Judul</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadProgress)}
+                                    onClick={() => void handleDownloadSegment(seg, seo.filename, segKey)}
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>MP4</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(downloadProgress)}
+                                    onClick={() => void handleUploadToFbReels(seg, seo, job)}
+                                    className={`px-2.5 py-1.5 text-xs font-semibold rounded-md inline-flex items-center gap-1 cursor-pointer ${
+                                      isUploaded
+                                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100'
+                                        : 'bg-blue-600 text-white hover:bg-blue-700'
+                                    }`}
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>{isUploaded ? 'Upload Ulang' : 'Upload'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Hapus Part ${seg.index}`}
+                                    onClick={() => void handleDeleteSegment(job.id, seg)}
+                                    className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                ) : (
+                  <div className="px-6 py-10 text-center text-xs text-slate-500">
+                    {totalPartsAll === 0
+                      ? 'Belum ada part potongan video di riwayat.'
+                      : 'Tidak ada part video yang sesuai filter atau pencarian.'}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </section>
       </main>
       )}

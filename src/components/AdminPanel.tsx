@@ -103,6 +103,7 @@ jobs:
                   xml = f.read()
               perms = [
                   "android.permission.INTERNET",
+                  "android.permission.ACCESS_NETWORK_STATE",
                   "android.permission.READ_EXTERNAL_STORAGE",
                   "android.permission.WRITE_EXTERNAL_STORAGE",
                   "android.permission.READ_MEDIA_VIDEO",
@@ -173,6 +174,7 @@ jobs:
               import android.app.Service;
               import android.content.Context;
               import android.content.Intent;
+              import android.content.SharedPreferences;
               import android.content.pm.ServiceInfo;
               import android.net.wifi.WifiManager;
               import android.os.Build;
@@ -183,6 +185,8 @@ jobs:
               public class ReelsCutterForegroundService extends Service {
                   public static final String CHANNEL_ID = "reelscutter_bg_channel";
                   public static final int NOTIFICATION_ID = 4091;
+                  public static final String PREFS_NAME = "reelscutter_daemon_prefs";
+                  public static final String PREF_DAEMON_PINNED = "daemon_pinned";
                   public static final String ACTION_START_OR_UPDATE = "com.limopancer.reelscutter.BG_UPDATE";
                   public static final String ACTION_STOP = "com.limopancer.reelscutter.BG_STOP";
                   public static final String ACTION_DAEMON_ON = "com.limopancer.reelscutter.DAEMON_ON";
@@ -191,13 +195,42 @@ jobs:
                   public static final String EXTRA_TEXT = "text";
                   public static final String EXTRA_PROGRESS = "progress";
 
-                  private static volatile boolean daemonPinned = false;
+                  private static volatile boolean daemonPinned = true;
+                  private static volatile boolean prefsLoaded = false;
                   private static volatile boolean serviceActive = false;
                   private static volatile int activeTaskCount = 0;
 
                   private PowerManager.WakeLock wakeLock;
                   private WifiManager.WifiLock wifiLock;
                   private boolean foregroundStarted = false;
+
+                  public static boolean initDaemonFromPrefs(Context context) {
+                      if (!prefsLoaded && context != null) {
+                          try {
+                              Context appCtx = context.getApplicationContext();
+                              SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                              daemonPinned = sp.getBoolean(PREF_DAEMON_PINNED, true);
+                              prefsLoaded = true;
+                          } catch (Exception ignored) {
+                              daemonPinned = true;
+                          }
+                      }
+                      return daemonPinned;
+                  }
+
+                  private static void saveDaemonPref(Context context, boolean enabled) {
+                      daemonPinned = enabled;
+                      prefsLoaded = true;
+                      if (context != null) {
+                          try {
+                              Context appCtx = context.getApplicationContext();
+                              appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                  .edit()
+                                  .putBoolean(PREF_DAEMON_PINNED, enabled)
+                                  .apply();
+                          } catch (Exception ignored) {}
+                      }
+                  }
 
                   public static boolean isDaemonPinned() {
                       return daemonPinned;
@@ -216,19 +249,21 @@ jobs:
                   }
 
                   public static void setDaemonPinned(Context context, boolean enabled) {
-                      daemonPinned = enabled;
+                      Context appCtx = context != null ? context.getApplicationContext() : null;
+                      saveDaemonPref(appCtx, enabled);
+                      if (appCtx == null) return;
                       if (enabled) {
                           startOrUpdate(
-                              context,
+                              appCtx,
                               "ReelsCutter · Mode Latar Belakang Aktif",
-                              "Tetap berjalan seperti Termux meski diminimize atau layar mati",
+                              "Tetap berjalan seperti Termux meski buka aplikasi lain atau layar mati",
                               -1
                           );
                       } else if (activeTaskCount <= 0) {
-                          stopService(context);
+                          stopService(appCtx);
                       } else {
                           startOrUpdate(
-                              context,
+                              appCtx,
                               "ReelsCutter Memproses Video",
                               "Menyelesaikan proses video di latar belakang...",
                               -1
@@ -237,16 +272,18 @@ jobs:
                   }
 
                   public static void startOrUpdate(Context context, String title, String text, int progress) {
+                      if (context == null) return;
+                      Context appCtx = context.getApplicationContext();
                       try {
-                          Intent intent = new Intent(context, ReelsCutterForegroundService.class);
+                          Intent intent = new Intent(appCtx, ReelsCutterForegroundService.class);
                           intent.setAction(ACTION_START_OR_UPDATE);
                           intent.putExtra(EXTRA_TITLE, title != null ? title : "ReelsCutter Aktif");
                           intent.putExtra(EXTRA_TEXT, text != null ? text : "Memproses video di latar belakang...");
                           intent.putExtra(EXTRA_PROGRESS, progress);
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                              context.startForegroundService(intent);
+                              appCtx.startForegroundService(intent);
                           } else {
-                              context.startService(intent);
+                              appCtx.startService(intent);
                           }
                       } catch (Exception ignored) {
                           // Safe fallback on OEM restrictions
@@ -254,23 +291,26 @@ jobs:
                   }
 
                   public static void stopService(Context context) {
+                      if (context == null) return;
+                      Context appCtx = context.getApplicationContext();
+                      initDaemonFromPrefs(appCtx);
                       try {
                           if (daemonPinned) {
                               startOrUpdate(
-                                  context,
+                                  appCtx,
                                   "ReelsCutter · Mode Latar Belakang Aktif",
-                                  "Siap di latar belakang seperti Termux · Aman diminimize",
+                                  "Siap di latar belakang seperti Termux · Aman buka aplikasi lain",
                                   -1
                               );
                               return;
                           }
-                          Intent intent = new Intent(context, ReelsCutterForegroundService.class);
+                          Intent intent = new Intent(appCtx, ReelsCutterForegroundService.class);
                           intent.setAction(ACTION_STOP);
-                          context.startService(intent);
+                          appCtx.startService(intent);
                       } catch (Exception ignored) {
                           try {
                               if (!daemonPinned) {
-                                  context.stopService(new Intent(context, ReelsCutterForegroundService.class));
+                                  appCtx.stopService(new Intent(appCtx, ReelsCutterForegroundService.class));
                               }
                           } catch (Exception ignored2) {}
                       }
@@ -374,10 +414,19 @@ jobs:
                   }
 
                   @Override
+                  public void onCreate() {
+                      super.onCreate();
+                      initDaemonFromPrefs(getApplicationContext());
+                      ensureChannel();
+                      acquireLocks();
+                  }
+
+                  @Override
                   public int onStartCommand(Intent intent, int flags, int startId) {
+                      initDaemonFromPrefs(getApplicationContext());
                       String action = intent != null ? intent.getAction() : ACTION_START_OR_UPDATE;
                       if (ACTION_DAEMON_OFF.equals(action)) {
-                          daemonPinned = false;
+                          saveDaemonPref(getApplicationContext(), false);
                           if (activeTaskCount > 0) {
                               ensureChannel();
                               acquireLocks();
@@ -409,7 +458,7 @@ jobs:
                               acquireLocks();
                               Notification n = buildNotification(
                                   "ReelsCutter · Mode Latar Belakang Aktif",
-                                  "Siap di latar belakang seperti Termux · Aman diminimize",
+                                  "Siap di latar belakang seperti Termux · Aman buka aplikasi lain",
                                   -1
                               );
                               NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -432,7 +481,7 @@ jobs:
                       }
 
                       if (ACTION_DAEMON_ON.equals(action)) {
-                          daemonPinned = true;
+                          saveDaemonPref(getApplicationContext(), true);
                       }
 
                       ensureChannel();
@@ -513,6 +562,10 @@ jobs:
               import android.media.MediaMetadataRetriever;
               import android.media.MediaMuxer;
               import android.media.MediaScannerConnection;
+              import android.net.ConnectivityManager;
+              import android.net.Network;
+              import android.net.NetworkCapabilities;
+              import android.net.NetworkInfo;
               import android.net.Uri;
               import android.os.Build;
               import android.os.Environment;
@@ -553,11 +606,45 @@ jobs:
                   private static final AtomicInteger ACTIVE_BG_TASKS = new AtomicInteger(0);
                   private static volatile long lastNotifUpdateMs = 0L;
 
+                  private Context appCtx() {
+                      return getContext().getApplicationContext();
+                  }
+
+                  private boolean isNetworkAvailable() {
+                      try {
+                          ConnectivityManager cm = (ConnectivityManager) appCtx().getSystemService(Context.CONNECTIVITY_SERVICE);
+                          if (cm == null) return true;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              Network activeNet = cm.getActiveNetwork();
+                              if (activeNet == null) return false;
+                              NetworkCapabilities caps = cm.getNetworkCapabilities(activeNet);
+                              return caps != null && (
+                                  caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                  || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                                  || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                                  || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                              );
+                          } else {
+                              NetworkInfo ni = cm.getActiveNetworkInfo();
+                              return ni != null && ni.isConnected();
+                          }
+                      } catch (Exception ignored) {
+                          return true;
+                      }
+                  }
+
+                  private void waitBrieflyForNetwork() {
+                      for (int i = 0; i < 10; i++) {
+                          if (isNetworkAvailable()) return;
+                          try { Thread.sleep(1000L); } catch (InterruptedException ignored) { return; }
+                      }
+                  }
+
                   private void acquireBgForeground(String title, String text, int pct) {
                       int count = ACTIVE_BG_TASKS.incrementAndGet();
                       ReelsCutterForegroundService.setActiveTaskCount(count);
                       lastNotifUpdateMs = System.currentTimeMillis();
-                      ReelsCutterForegroundService.startOrUpdate(getContext(), title, text, pct);
+                      ReelsCutterForegroundService.startOrUpdate(appCtx(), title, text, pct);
                   }
 
                   private void updateBgForeground(String title, String text, int pct) {
@@ -566,7 +653,7 @@ jobs:
                           return;
                       }
                       lastNotifUpdateMs = now;
-                      ReelsCutterForegroundService.startOrUpdate(getContext(), title, text, pct);
+                      ReelsCutterForegroundService.startOrUpdate(appCtx(), title, text, pct);
                   }
 
                   private void releaseBgForeground() {
@@ -574,7 +661,7 @@ jobs:
                       if (rem <= 0) {
                           ACTIVE_BG_TASKS.set(0);
                           ReelsCutterForegroundService.setActiveTaskCount(0);
-                          ReelsCutterForegroundService.stopService(getContext());
+                          ReelsCutterForegroundService.stopService(appCtx());
                       } else {
                           ReelsCutterForegroundService.setActiveTaskCount(rem);
                       }
@@ -669,7 +756,8 @@ jobs:
 
                   @PluginMethod
                   public void getBackgroundStatus(PluginCall call) {
-                      Context ctx = getContext();
+                      Context ctx = appCtx();
+                      ReelsCutterForegroundService.initDaemonFromPrefs(ctx);
                       boolean ignoringBattery = true;
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                           try {
@@ -699,7 +787,7 @@ jobs:
                   @PluginMethod
                   public void setPersistentBackgroundMode(PluginCall call) {
                       boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
-                      ReelsCutterForegroundService.setDaemonPinned(getContext(), enabled);
+                      ReelsCutterForegroundService.setDaemonPinned(appCtx(), enabled);
                       JSObject ret = new JSObject();
                       ret.put("daemonEnabled", ReelsCutterForegroundService.isDaemonPinned());
                       ret.put("serviceRunning", ReelsCutterForegroundService.isServiceRunning());
@@ -815,8 +903,11 @@ jobs:
                       state.title = title;
                       state.createdAt = createdAt;
                       state.status = "downloading";
-                      state.stepLabel = "Menyambung unduhan latar belakang...";
+                      state.stepLabel = "Mengunduh video FB di latar belakang...";
                       DOWNLOAD_JOBS.put(jobId, state);
+
+                      // Start ForegroundService synchronously before background thread & app switch
+                      acquireBgForeground("Mengunduh Video Facebook", state.stepLabel, 0);
 
                       JSObject startedRet = new JSObject();
                       startedRet.put("started", true);
@@ -824,34 +915,36 @@ jobs:
                       call.resolve(startedRet);
 
                       CUT_EXECUTOR.execute(() -> {
-                          acquireBgForeground("Mengunduh Video Facebook", state.stepLabel, 0);
-                          File dlDir = new File(getContext().getFilesDir(), "ReelsCutterDownloads");
+                          File dlDir = new File(appCtx().getFilesDir(), "ReelsCutterDownloads");
                           dlDir.mkdirs();
                           File outFile = new File(dlDir, jobId + ".mp4");
                           if (outFile.exists()) {
                               outFile.delete();
                           }
 
-                          boolean useDirect = (proxyUrl == null || proxyUrl.isEmpty());
+                          boolean hasDirect = (directUrl != null && !directUrl.isEmpty());
+                          boolean hasProxy = (proxyUrl != null && !proxyUrl.isEmpty());
+                          boolean useDirect = hasDirect;
                           long downloaded = 0L;
                           long totalBytes = 0L;
                           int retries = 0;
-                          final int MAX_RETRIES = 14;
+                          final int MAX_RETRIES = 36;
                           byte[] buf = new byte[65536];
 
                           try {
                               while (true) {
-                                  String targetUrl = (useDirect && directUrl != null && !directUrl.isEmpty()) ? directUrl : proxyUrl;
+                                  String targetUrl = (useDirect && hasDirect) ? directUrl : (hasProxy ? proxyUrl : directUrl);
                                   HttpURLConnection conn = null;
                                   try {
                                       URL u = new URL(targetUrl);
                                       conn = (HttpURLConnection) u.openConnection();
                                       conn.setInstanceFollowRedirects(true);
-                                      conn.setConnectTimeout(20000);
-                                      conn.setReadTimeout(35000);
+                                      conn.setConnectTimeout(25000);
+                                      conn.setReadTimeout(60000);
                                       conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36");
                                       conn.setRequestProperty("Accept", "*/*");
                                       conn.setRequestProperty("Accept-Encoding", "identity");
+                                      conn.setRequestProperty("Connection", "keep-alive");
                                       if (!useDirect && token != null && !token.isEmpty()) {
                                           conn.setRequestProperty("Authorization", "Bearer " + token);
                                           conn.setRequestProperty("X-License-Token", token);
@@ -863,7 +956,12 @@ jobs:
                                       int code = conn.getResponseCode();
                                       String ct = conn.getContentType() != null ? conn.getContentType().toLowerCase(Locale.ROOT) : "";
 
-                                      if (!useDirect && (code >= 400 || ct.contains("application/json") || ct.contains("text/html")) && directUrl != null && !directUrl.isEmpty()) {
+                                      if (useDirect && hasProxy && (code >= 400 || ct.contains("application/json") || ct.contains("text/html"))) {
+                                          useDirect = false;
+                                          conn.disconnect();
+                                          continue;
+                                      }
+                                      if (!useDirect && hasDirect && (code >= 400 || ct.contains("application/json") || ct.contains("text/html"))) {
                                           useDirect = true;
                                           conn.disconnect();
                                           continue;
@@ -938,13 +1036,23 @@ jobs:
                                       if (totalBytes <= 0L || downloaded >= totalBytes) {
                                           break;
                                       }
-                                      throw new Exception("Koneksi terputus sebelum unduhan selesai.");
+                                      throw new Exception("Stream terputus sebelum unduhan selesai.");
                                   } catch (Exception loopErr) {
                                       retries++;
                                       if (retries <= MAX_RETRIES) {
-                                          state.stepLabel = String.format(Locale.US, "Menyambung ulang unduhan (%.1f MB tersimpan, percobaan %d)...", downloaded / (1024.0 * 1024.0), retries);
-                                          updateBgForeground("Mengunduh Video Facebook", state.stepLabel, state.progress);
-                                          try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
+                                          if (useDirect && hasProxy && (retries % 4 == 0)) {
+                                              useDirect = false;
+                                          } else if (!useDirect && hasDirect) {
+                                              useDirect = true;
+                                          }
+                                          waitBrieflyForNetwork();
+                                          double mbSaved = downloaded / (1024.0 * 1024.0);
+                                          if (retries >= 3) {
+                                              state.stepLabel = String.format(Locale.US, "Melanjutkan unduhan otomatis (%.1f MB tersimpan, percobaan %d)...", mbSaved, retries);
+                                              updateBgForeground("Mengunduh Video Facebook", state.stepLabel, state.progress);
+                                          }
+                                          long waitMs = Math.min(3500L, 600L * retries);
+                                          try { Thread.sleep(waitMs); } catch (InterruptedException ignored) {}
                                           continue;
                                       }
                                       throw loopErr;
@@ -1272,13 +1380,14 @@ jobs:
                       state.createdAt = createdAt;
                       CUT_JOBS.put(jobId, state);
 
+                      acquireBgForeground("Memotong Video Latar Belakang", "Mempersiapkan pemotongan video...", 0);
+
                       JSObject startedRet = new JSObject();
                       startedRet.put("started", true);
                       startedRet.put("jobId", jobId);
                       call.resolve(startedRet);
 
                       CUT_EXECUTOR.execute(() -> {
-                          acquireBgForeground("Memotong Video Latar Belakang", "Mempersiapkan pemotongan video...", 0);
                           try {
                               runCutJobInternal(state, uriStr, intervalSecRaw, autoCut, baseFilename);
                           } finally {
@@ -1656,6 +1765,59 @@ jobs:
                       }
                       JSObject ret = new JSObject();
                       ret.put("cleaned", true);
+                      call.resolve(ret);
+                  }
+
+                  @PluginMethod
+                  public void deleteSegmentFile(PluginCall call) {
+                      String jobId = call.getString("jobId", "");
+                      String uriStr = call.getString("uri", "");
+                      String filename = call.getString("filename", "");
+                      boolean deleted = false;
+
+                      try {
+                          Context ctx = appCtx();
+                          String filesBase = new File(ctx.getFilesDir(), "ReelsCutterJobs").getCanonicalPath();
+                          String cacheBase = new File(ctx.getCacheDir(), "ReelsCutterJobs").getCanonicalPath();
+
+                          if (uriStr != null && !uriStr.isEmpty()) {
+                              Uri parsed = Uri.parse(uriStr);
+                              if ("file".equals(parsed.getScheme()) && parsed.getPath() != null) {
+                                  File target = new File(parsed.getPath());
+                                  String canon = target.getCanonicalPath();
+                                  if ((canon.startsWith(filesBase) || canon.startsWith(cacheBase)) && target.exists() && target.isFile()) {
+                                      deleted = target.delete();
+                                  }
+                              }
+                          }
+
+                          if (!deleted && jobId != null && !jobId.isEmpty() && filename != null && !filename.isEmpty()) {
+                              String safeName = new File(filename).getName();
+                              File f1 = new File(new File(ctx.getFilesDir(), "ReelsCutterJobs/" + jobId), safeName);
+                              if (f1.getCanonicalPath().startsWith(filesBase) && f1.exists() && f1.isFile()) {
+                                  deleted = f1.delete();
+                              }
+                          }
+
+                          if (jobId != null && !jobId.isEmpty()) {
+                              CutJobState state = CUT_JOBS.get(jobId);
+                              if (state != null) {
+                                  synchronized (state.segments) {
+                                      for (int i = state.segments.size() - 1; i >= 0; i--) {
+                                          CutSegmentMeta m = state.segments.get(i);
+                                          boolean matchUri = uriStr != null && !uriStr.isEmpty() && uriStr.equals(m.fileUri);
+                                          boolean matchName = filename != null && !filename.isEmpty() && filename.equals(m.filename);
+                                          if (matchUri || matchName) {
+                                              state.segments.remove(i);
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {}
+
+                      JSObject ret = new JSObject();
+                      ret.put("deleted", deleted);
                       call.resolve(ret);
                   }
 
@@ -2054,15 +2216,35 @@ jobs:
               import android.content.pm.PackageManager;
               import android.os.Build;
               import android.os.Bundle;
+              import android.os.Handler;
+              import android.os.Looper;
               import androidx.core.app.ActivityCompat;
               import androidx.core.content.ContextCompat;
               import com.getcapacitor.BridgeActivity;
 
               public class MainActivity extends BridgeActivity {
+                  private void keepWebViewTimersAlive() {
+                      if (!ReelsCutterForegroundService.shouldKeepWebViewAlive()) return;
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          try {
+                              getBridge().getWebView().onResume();
+                              getBridge().getWebView().resumeTimers();
+                          } catch (Exception ignored) {}
+                      }
+                  }
+
                   @Override
                   public void onCreate(Bundle savedInstanceState) {
                       registerPlugin(MediaSavePlugin.class);
                       super.onCreate(savedInstanceState);
+                      if (ReelsCutterForegroundService.initDaemonFromPrefs(getApplicationContext())) {
+                          ReelsCutterForegroundService.startOrUpdate(
+                              getApplicationContext(),
+                              "ReelsCutter · Mode Latar Belakang Aktif",
+                              "Tetap berjalan seperti Termux · Aman buka aplikasi lain",
+                              -1
+                          );
+                      }
                       if (Build.VERSION.SDK_INT >= 33) {
                           if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                               != PackageManager.PERMISSION_GRANTED) {
@@ -2078,12 +2260,15 @@ jobs:
                   @Override
                   public void onPause() {
                       super.onPause();
-                      if (ReelsCutterForegroundService.shouldKeepWebViewAlive() && getBridge() != null && getBridge().getWebView() != null) {
-                          try {
-                              getBridge().getWebView().onResume();
-                              getBridge().getWebView().resumeTimers();
-                          } catch (Exception ignored) {}
-                      }
+                      keepWebViewTimersAlive();
+                      new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewTimersAlive, 120L);
+                  }
+
+                  @Override
+                  public void onStop() {
+                      super.onStop();
+                      keepWebViewTimersAlive();
+                      new Handler(Looper.getMainLooper()).postDelayed(this::keepWebViewTimersAlive, 150L);
                   }
               }
           """)

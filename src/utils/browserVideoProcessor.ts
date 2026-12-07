@@ -67,6 +67,11 @@ interface CapacitorMediaSaveCutPlugin {
   }) => Promise<{ started: boolean; jobId: string }>;
   getCutProgress: (opts: { jobId: string }) => Promise<NativeCutProgressResponse>;
   cleanupCutJob: (opts: { jobId: string }) => Promise<{ cleaned: boolean }>;
+  deleteSegmentFile?: (opts: {
+    jobId?: string;
+    uri?: string;
+    filename?: string;
+  }) => Promise<{ deleted: boolean }>;
   startFbDownloadJob: (opts: {
     jobId: string;
     proxyUrl: string;
@@ -703,13 +708,38 @@ export function mapNativeCutSegments(
   }));
 }
 
+export async function deleteNativeSegmentFile(opts: {
+  jobId: string;
+  uri?: string;
+  filename?: string;
+}): Promise<boolean> {
+  if (!isCapacitorNative() || !MediaSaveCut.deleteSegmentFile) return false;
+  try {
+    const res = await MediaSaveCut.deleteSegmentFile(opts);
+    return Boolean(res?.deleted);
+  } catch {
+    return false;
+  }
+}
+
 export async function pollNativeFbDownloadUntilDone(params: {
   jobId: string;
   onProgress: (loadedMb: number, pct: number, statusNote?: string) => void;
 }): Promise<{ fileUri: string; totalBytes: number; cutAlreadyStarted?: boolean }> {
+  let bridgeErrors = 0;
   while (true) {
     await new Promise<void>((r) => window.setTimeout(r, 450));
-    const st = await MediaSaveCut.getFbDownloadProgress({ jobId: params.jobId });
+    let st: NativeDownloadProgressResponse;
+    try {
+      st = await MediaSaveCut.getFbDownloadProgress({ jobId: params.jobId });
+      bridgeErrors = 0;
+    } catch (err) {
+      bridgeErrors += 1;
+      if (bridgeErrors <= 4) {
+        continue;
+      }
+      throw err;
+    }
     const loadedMb = (st.loadedBytes || 0) / (1024 * 1024);
     params.onProgress(loadedMb, st.progress ?? -1, st.stepLabel);
     if (st.status === 'error') {
@@ -815,7 +845,7 @@ export async function fetchFacebookVideoFile(params: {
     let useDirect = false;
     let supportsRange = true;
     let retries = 0;
-    const MAX_RETRIES = 14;
+    const MAX_RETRIES = 30;
 
     while (true) {
       const targetUrl = useDirect && params.directUrl ? params.directUrl : params.proxyUrl;
@@ -929,12 +959,33 @@ export async function fetchFacebookVideoFile(params: {
           err instanceof TypeError ||
           (err instanceof Error && err.name === 'AbortError');
         if (retries <= MAX_RETRIES && (loaded > 0 || isNetworkAbort)) {
+          const curPct = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1;
           params.onProgress(
             loaded / (1024 * 1024),
-            totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : -1,
-            `Menyambung ulang unduhan (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan)...`
+            curPct,
+            retries >= 3
+              ? `Melanjutkan unduhan otomatis (${(loaded / (1024 * 1024)).toFixed(1)} MB tersimpan)...`
+              : undefined
           );
-          await new Promise<void>((r) => window.setTimeout(r, 900));
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            await new Promise<void>((resolve) => {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                document.removeEventListener('visibilitychange', onVis);
+                window.clearTimeout(timer);
+                resolve();
+              };
+              const onVis = () => {
+                if (document.visibilityState === 'visible') finish();
+              };
+              const timer = window.setTimeout(finish, 4000);
+              document.addEventListener('visibilitychange', onVis);
+            });
+          } else {
+            await new Promise<void>((r) => window.setTimeout(r, 900));
+          }
           supportsRange = true;
           continue;
         }
@@ -970,9 +1021,20 @@ export async function pollNativeCutJobUntilDone(params: {
   const estParts = params.knownParts || 1;
   const effectiveDur = params.knownDuration || 0;
 
+  let bridgeErrors = 0;
   while (true) {
     await new Promise<void>((r) => window.setTimeout(r, 400));
-    const st = await MediaSaveCut.getCutProgress({ jobId });
+    let st: NativeCutProgressResponse;
+    try {
+      st = await MediaSaveCut.getCutProgress({ jobId });
+      bridgeErrors = 0;
+    } catch (err) {
+      bridgeErrors += 1;
+      if (bridgeErrors <= 4) {
+        continue;
+      }
+      throw err;
+    }
     const mappedSegments = mapNativeCutSegments(st.segments);
 
     if (st.status === 'error') {
